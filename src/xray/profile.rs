@@ -663,7 +663,7 @@ fn fetch_subscription_using(
         None
     };
     let bytes = fetch(url.as_str(), hwid.as_deref())?;
-    let nodes = parse_nodes_inner(&bytes, true)?;
+    let nodes = parse_subscription(&bytes)?;
     if hwid.is_some() {
         ensure!(
             !nodes.iter().any(|node| {
@@ -803,6 +803,21 @@ fn valid_fingerprint(fingerprint: &str) -> bool {
 
 fn parse_nodes(bytes: &[u8]) -> Result<Vec<Node>> {
     parse_nodes_inner(bytes, false)
+}
+
+fn parse_subscription(bytes: &[u8]) -> Result<Vec<Node>> {
+    ensure!(bytes.len() <= MAX_IMPORT, "Xray subscription exceeds 1 MiB");
+    // Detect gzip even when a provider omits Content-Encoding.
+    if !bytes.starts_with(b"\x1f\x8b") {
+        return parse_nodes_inner(bytes, true);
+    }
+
+    let mut decoded = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take((MAX_IMPORT + 1) as u64)
+        .read_to_end(&mut decoded)
+        .context("Invalid gzip-compressed Xray subscription")?;
+    parse_nodes_inner(&decoded, true)
 }
 
 fn parse_nodes_inner(bytes: &[u8], subscription: bool) -> Result<Vec<Node>> {
@@ -972,8 +987,79 @@ fn parse_node(line: &str) -> Result<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Compression, write::GzEncoder};
 
     const NODE: &str = "vless://00000000-0000-4000-8000-000000000001@vpn.example.test:443?type=tcp&security=tls&flow=xtls-rprx-vision&sni=cert.example.test&alpn=http%2F1.1&fp=chrome#Demo";
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        gzip_with(bytes, Compression::fast())
+    }
+
+    fn gzip_with(bytes: &[u8], compression: Compression) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), compression);
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn subscription_fetch_accepts_plain_text_and_gzip_text_or_base64() {
+        let url = https_url("https://example.test/subscription").unwrap();
+        let base64 = general_purpose::STANDARD.encode(NODE);
+        for body in [
+            NODE.as_bytes().to_vec(),
+            gzip(NODE.as_bytes()),
+            gzip(base64.as_bytes()),
+        ] {
+            let nodes = fetch_subscription_using(&url, None, |_, _| Ok(body)).unwrap();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].host, "vpn.example.test");
+        }
+    }
+
+    #[test]
+    fn subscription_rejects_truncated_gzip_and_invalid_checksum() {
+        let mut compressed = gzip(NODE.as_bytes());
+        assert_eq!(
+            parse_subscription(&compressed[..compressed.len() - 1])
+                .err()
+                .unwrap()
+                .to_string(),
+            "Invalid gzip-compressed Xray subscription"
+        );
+        let crc = compressed.len() - 8;
+        compressed[crc] ^= 1;
+        assert_eq!(
+            parse_subscription(&compressed).err().unwrap().to_string(),
+            "Invalid gzip-compressed Xray subscription"
+        );
+    }
+
+    #[test]
+    fn subscription_limits_the_uncompressed_document_to_one_mib() {
+        let mut document = NODE.as_bytes().to_vec();
+        document.resize(MAX_IMPORT, b' ');
+        assert_eq!(parse_subscription(&gzip(&document)).unwrap().len(), 1);
+        document.push(b' ');
+        assert_eq!(
+            parse_subscription(&gzip(&document))
+                .err()
+                .unwrap()
+                .to_string(),
+            "Xray subscription exceeds 1 MiB"
+        );
+    }
+
+    #[test]
+    fn subscription_limits_the_compressed_body_to_one_mib() {
+        let mut document = NODE.as_bytes().to_vec();
+        document.resize(MAX_IMPORT, b' ');
+        let compressed = gzip_with(&document, Compression::none());
+        assert!(compressed.len() > MAX_IMPORT);
+        assert_eq!(
+            parse_subscription(&compressed).err().unwrap().to_string(),
+            "Xray subscription exceeds 1 MiB"
+        );
+    }
 
     #[test]
     fn shadownet_downloads_reuse_one_saved_identity_and_other_sources_do_not_send_it() {
