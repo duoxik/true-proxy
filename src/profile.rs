@@ -114,7 +114,9 @@ impl Profile {
                 let mut proxy = Self::unprotected_proxy(portable);
                 proxy.protected_password = if let Some(previous) =
                     config.proxies.iter().find(|p| p.id == portable.id)
-                    && previous.password().ok().flatten() == portable.password
+                    && previous
+                        .password()
+                        .is_ok_and(|saved| saved == portable.password)
                 {
                     previous.protected_password.clone()
                 } else {
@@ -216,5 +218,17 @@ mod tests {
             .apply(&mut config)
             .unwrap();
         assert_eq!(config.proxies[0].protected_password, ciphertext);
+        // Corrupt DPAPI ciphertext must be cleared when imported JSON removes the password.
+        config.proxies[0].protected_password = Some("!!!not-valid-dpapi!!!".into());
+        let cleared = text().replace("\"port\":1080", "\"port\":1080,\"password\":null");
+        Profile::parse(&cleared)
+            .unwrap()
+            .apply(&mut config)
+            .unwrap();
+        assert!(config.proxies[0].protected_password.is_none());
+        // Empty-string password roundtrips safely through DPAPI without UB/panic.
+        let empty = text().replace("\"port\":1080", "\"port\":1080,\"password\":\"\"");
+        Profile::parse(&empty).unwrap().apply(&mut config).unwrap();
+        assert_eq!(config.proxies[0].password().unwrap().as_deref(), Some(""));
     }
 }

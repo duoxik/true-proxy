@@ -8,14 +8,62 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HANDLE},
-    Security::Cryptography::*,
+    Foundation::{CloseHandle, FILETIME, HANDLE, LocalFree},
+    Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        Cryptography::*,
+        SECURITY_ATTRIBUTES,
+    },
+    Storage::FileSystem::CreateDirectoryW,
     System::Threading::{
         CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetProcessTimes, OpenEventW,
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
         WaitForSingleObject,
     },
 };
+
+/// Create a directory restricted to SYSTEM and Administrators when running elevated
+/// so Medium-IL processes cannot plant DLLs or swap staged binaries inside it.
+pub fn create_private_dir(path: &Path) -> Result<()> {
+    if !super::is_admin() {
+        fs::create_dir(path)?;
+        return Ok(());
+    }
+    let sddl = super::wide("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)");
+    let mut descriptor = ptr::null_mut();
+    ensure!(
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        } != 0,
+        "Could not construct update directory security descriptor"
+    );
+    struct SdGuard(*mut std::ffi::c_void);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+    let _guard = SdGuard(descriptor);
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let wide = super::wide(path);
+    ensure!(
+        unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) } != 0,
+        "Could not create private update directory: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
 
 struct Algorithm(BCRYPT_ALG_HANDLE);
 impl Drop for Algorithm {
@@ -43,6 +91,11 @@ fn crypto(status: i32) -> Result<()> {
 }
 
 pub fn sha256(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    sha256_file(&mut file)
+}
+
+pub fn sha256_file(file: &mut fs::File) -> Result<String> {
     let mut algorithm = ptr::null_mut();
     // SAFETY: provider/hash handles are exclusively owned. Hash backing storage
     // stays allocated until BCryptDestroyHash, before closing the provider.
@@ -84,7 +137,6 @@ pub fn sha256(path: &Path) -> Result<String> {
         _algorithm: algorithm,
         _object: object,
     };
-    let mut file = fs::File::open(path)?;
     ensure!(
         file.metadata()?.len() <= crate::updates::MAX_EXE_SIZE,
         "The executable is too large"
@@ -100,6 +152,10 @@ pub fn sha256(path: &Path) -> Result<String> {
     let mut digest = [0u8; 32];
     crypto(unsafe { BCryptFinishHash(hash.handle, digest.as_mut_ptr(), 32, 0) })?;
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub(super) fn process_created(handle: HANDLE) -> Result<u64> {
+    created(handle)
 }
 
 fn created(handle: HANDLE) -> Result<u64> {

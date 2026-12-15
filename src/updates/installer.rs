@@ -37,14 +37,24 @@ pub fn prepare(staged: &Staged) -> Result<()> {
     validate_pe(&staged.payload())?;
     let current = std::env::current_exe()?;
     let helper = staged.directory.join("updater.exe");
-    if helper.exists() {
-        ensure!(
-            update::sha256(&helper)? == update::sha256(&current)?,
-            "The update helper is corrupt"
-        );
-    } else {
+    if !helper.exists() {
         copy_new(&current, &helper)?;
     }
+    ensure!(
+        !super::is_reparse(&helper),
+        "The update helper must not be a link"
+    );
+    // Keep a read-only share lock on updater.exe across verification and spawn
+    // so another process cannot overwrite or swap it in a TOCTOU window.
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut helper_lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(&helper)?;
+    ensure!(
+        update::sha256_file(&mut helper_lock)? == update::sha256(&current)?,
+        "The update helper is corrupt"
+    );
     let creation = update::current_created()?;
     for name in ["ready", "error.txt"] {
         let path = staged.directory.join(name);
@@ -59,6 +69,7 @@ pub fn prepare(staged: &Staged) -> Result<()> {
         staged.release.sha256.clone().into(),
     ];
     let mut child = update::spawn_hidden(&helper, &arguments)?;
+    drop(helper_lock);
     let started = Instant::now();
     let result = (|| {
         loop {
@@ -131,8 +142,20 @@ pub fn apply(pid: u32, creation: u64, digest: &str) -> Result<()> {
         .parent()
         .context("Could not find the updates directory")?;
     let result = apply_inner(&helper, directory, pid, creation, digest);
-    if let Err(error) = &result {
-        let _ = fs::write(directory.join("error.txt"), format!("{error:#}"));
+    if let Err(error) = &result
+        && !super::is_reparse(directory)
+    {
+        let error_path = directory.join("error.txt");
+        if error_path.exists() && !super::is_reparse(&error_path) {
+            let _ = fs::remove_file(&error_path);
+        }
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&error_path)
+        {
+            let _ = write!(file, "{error:#}");
+        }
     }
     result
 }
@@ -183,10 +206,11 @@ fn apply_inner(
             )?;
             if let Err(error) = health.wait(&mut child) {
                 // Stop only the process we just launched before restoring its EXE.
+                // Ignore a benign kill error if the child already exited in the race window.
                 if child.try_wait()?.is_none() {
-                    child.kill()?;
+                    let _ = child.kill();
                 }
-                child.wait()?;
+                let _ = child.wait();
                 return Err(error);
             }
             Ok(())

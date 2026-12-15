@@ -5,6 +5,8 @@ mod app;
 slint::include_modules!();
 
 fn main() {
+    #[cfg(windows)]
+    true_proxy::platform::windows::harden_dll_search_order();
     // Retain upstream notices in the standalone EXE without adding a UI screen.
     std::hint::black_box(include_str!("../docs/licenses/lucide.txt"));
     // Integration-only parent: never shipped and never opens UI, UAC or WinDivert.
@@ -137,7 +139,7 @@ fn main() {
         let result = (|| -> anyhow::Result<std::path::PathBuf> {
             let driver = true_proxy::platform::windows::divert::Driver::load()?;
             driver.validate_filter("!impostor and !loopback and ((outbound and (tcp or udp)) or (inbound and (tcp.SrcPort == 53 or udp.SrcPort == 53)))", 0)?;
-            driver.validate_filter("event == CLOSE and protocol == 17", 3)?;
+            driver.validate_filter("event == CLOSE and (protocol == 6 or protocol == 17)", 3)?;
             Ok(driver.library_path().to_owned())
         })();
         let report_data = match &result {
@@ -154,6 +156,12 @@ fn main() {
         });
     }
     if let Err(error) = app::run() {
+        // When launched by the update helper with --update-health, exit immediately
+        // instead of blocking behind a modal dialog for 30s so rollback happens at once.
+        let update_health = std::env::args_os().any(|arg| arg == "--update-health");
+        if update_health {
+            std::process::exit(1);
+        }
         true_proxy::platform::show_error(&format!("{error:#}"));
         std::process::exit(1);
     }
@@ -791,7 +799,14 @@ mod ui_tests {
             field("Port number for US").accessible_value().as_deref(),
             Some("2082")
         );
-        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied = (0..64)
+            .find_map(|_| {
+                let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+                let port = tcp.local_addr().ok()?.port();
+                let _udp = std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+                Some(tcp)
+            })
+            .expect("Could not allocate a free TCP+UDP port");
         let number = occupied.local_addr().unwrap().port().to_string();
         replace(&number);
         key(Key::Return);

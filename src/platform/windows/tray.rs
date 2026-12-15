@@ -93,7 +93,11 @@ fn icon(active: bool) -> Result<Icon> {
     {
         target.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
     }
-    let mask = Bitmap(unsafe { CreateBitmap(size as i32, size as i32, 1, 1, ptr::null()) });
+    // Zero-initialized 1bpp mask (each scanline word-aligned to 16 bits).
+    let mask_stride = (size as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * size as usize];
+    let mask =
+        Bitmap(unsafe { CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr().cast()) });
     ensure!(!mask.0.is_null(), "Could not create the tray icon mask");
     let handle = unsafe {
         CreateIconIndirect(&ICONINFO {

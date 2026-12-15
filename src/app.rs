@@ -308,6 +308,7 @@ fn wire_window_statistics(
                 }
                 3 => {
                     if preview_connections && !preview_seeded.replace(true) {
+                        activity::sync_tracking(&ui, &statistics);
                         preview::populate_connections(&statistics);
                     }
                     activity::render(&ui, &statistics);
@@ -555,11 +556,14 @@ fn worker(
                 let result = thread::Builder::new()
                     .name("proxy-startup".into())
                     .spawn(move || {
-                        let previous = platform::autostart_enabled();
-                        let result = match previous.as_ref() {
-                            Ok(_) => requested
-                                .map_or_else(platform::autostart_enabled, platform::set_autostart),
-                            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                        let result = match requested {
+                            Some(enable) => platform::set_autostart(enable),
+                            None => platform::autostart_enabled(),
+                        };
+                        let fallback = if result.is_err() {
+                            platform::autostart_enabled().unwrap_or(false)
+                        } else {
+                            false
                         };
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = weak.upgrade() {
@@ -567,7 +571,7 @@ fn worker(
                                 match result {
                                     Ok(enabled) => ui.set_autostart_enabled(enabled),
                                     Err(error) => {
-                                        ui.set_autostart_enabled(previous.unwrap_or(false));
+                                        ui.set_autostart_enabled(fallback);
                                         ui.set_notice(
                                             format!("Could not update startup settings: {error:#}")
                                                 .into(),
@@ -650,9 +654,9 @@ pub fn run() -> Result<()> {
     #[cfg(windows)]
     if !interactive_preview
         && let Some(i) = arguments.iter().position(|a| a == "--wait-parent")
-        && let Some(pid) = arguments.get(i + 1).and_then(|s| s.parse().ok())
+        && let Some(spec) = arguments.get(i + 1)
     {
-        platform::windows::wait_for_parent(pid)?;
+        platform::windows::wait_for_parent(spec)?;
     }
     let _instance = if preview.is_none() {
         let Some(instance) = platform::SingleInstance::acquire()? else {
@@ -977,7 +981,22 @@ pub fn run() -> Result<()> {
             if let Some(ui) = weak.upgrade() {
                 let result = (|| {
                     let proxy = proxies::from_form(&ui, &state.borrow())?;
-                    pending::persist(&ui, &state, &path, &statuses.lock().unwrap(), |c| {
+                    let endpoint_changed = state
+                        .borrow()
+                        .proxies
+                        .iter()
+                        .find(|p| p.id == proxy.id)
+                        .is_none_or(|old| {
+                            old.host != proxy.host
+                                || old.port != proxy.port
+                                || old.username != proxy.username
+                                || old.protected_password != proxy.protected_password
+                        });
+                    let mut locked_statuses = statuses.lock().unwrap();
+                    if endpoint_changed {
+                        locked_statuses.remove(&proxy.id);
+                    }
+                    pending::persist(&ui, &state, &path, &locked_statuses, |c| {
                         if let Some(old) = c.proxies.iter_mut().find(|p| p.id == proxy.id) {
                             *old = proxy;
                         } else {
@@ -985,10 +1004,7 @@ pub fn run() -> Result<()> {
                         }
                         Ok(())
                     })?;
-                    statuses
-                        .lock()
-                        .unwrap()
-                        .remove(&ui.get_form_id().to_string());
+                    drop(locked_statuses);
                     ui.set_form_probe_token("".into());
                     ui.set_form_probe_status("".into());
                     ui.set_form_probe_health(0);
@@ -1266,7 +1282,7 @@ pub fn run() -> Result<()> {
         ui.set_busy(true);
     }
     #[cfg(windows)]
-    let restoring_xray = if preview.is_none() {
+    let (restoring_xray, xray_handle) = if preview.is_none() {
         let directory = path
             .parent()
             .context("Missing configuration directory")?
@@ -1286,15 +1302,17 @@ pub fn run() -> Result<()> {
                 }
             },
         ) {
-            Ok(restoring) => restoring,
+            Ok((restoring, handle)) => (restoring, Some(handle)),
             Err(error) => {
-                ui.global::<XrayModule>()
-                    .set_error(format!("Could not open Xray settings: {error:#}").into());
-                false
+                let message = format!("Could not open Xray settings: {error:#}");
+                let xray = ui.global::<XrayModule>();
+                xray.set_error(message.as_str().into());
+                xray.set_module_error(message.into());
+                (false, None)
             }
         }
     } else {
-        false
+        (false, None)
     };
     #[cfg(not(windows))]
     let restoring_xray = false;
@@ -1381,6 +1399,10 @@ pub fn run() -> Result<()> {
     preview_timer.stop();
     let _ = sender.send(Command::Quit);
     let _ = worker.join();
+    #[cfg(windows)]
+    if let Some(handle) = xray_handle {
+        handle.shutdown();
+    }
     if let Some(dir) = interactive_directory {
         for name in [
             "config.json",
@@ -1396,6 +1418,7 @@ pub fn run() -> Result<()> {
 }
 
 fn reset_rule(ui: &MainWindow) {
+    routing::clear_process_selection(ui);
     ui.set_form_manual(false);
     ui.set_form_new_process("".into());
     ui.set_form_new_path("".into());

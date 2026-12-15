@@ -193,6 +193,13 @@ pub(super) fn image_path(pid: u32) -> Result<String> {
         !handle.is_null(),
         "Could not read the executable path for PID {pid}"
     );
+    let mut stack = [0u16; 1024];
+    let mut length = stack.len() as u32;
+    let result = unsafe { QueryFullProcessImageNameW(handle, 0, stack.as_mut_ptr(), &mut length) };
+    if result != 0 {
+        unsafe { CloseHandle(handle) };
+        return Ok(String::from_utf16(&stack[..length as usize])?);
+    }
     let mut path = vec![0u16; 32768];
     let mut length = path.len() as u32;
     let result = unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length) };
@@ -230,9 +237,25 @@ pub(super) fn identify_pid(pid: u32) -> Result<Process> {
     Ok(Process { pid, name, path })
 }
 
-fn owner_pid(flow: FlowKey, protocol: Protocol) -> Result<u32> {
-    let tcp = protocol == Protocol::Tcp;
-    let ipv4 = flow.source.is_ipv4();
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OwnerMatch {
+    #[default]
+    None,
+    One(u32),
+    Conflict,
+}
+
+impl OwnerMatch {
+    fn record(&mut self, pid: u32) {
+        *self = match *self {
+            Self::None => Self::One(pid),
+            Self::One(other) if other == pid => Self::One(pid),
+            Self::One(_) | Self::Conflict => Self::Conflict,
+        };
+    }
+}
+
+fn query_owner_table(tcp: bool, ipv4: bool) -> Result<(Vec<u32>, usize)> {
     let family = if ipv4 { 2 } else { 23 };
     let call = if tcp {
         GetExtendedTcpTable
@@ -241,48 +264,85 @@ fn owner_pid(flow: FlowKey, protocol: Protocol) -> Result<u32> {
     };
     let class = if tcp { 5 } else { 1 };
     let mut size = 0;
-    unsafe { call(ptr::null_mut(), &mut size, 0, family, class, 0) };
+    let status = unsafe { call(ptr::null_mut(), &mut size, 0, family, class, 0) };
     ensure!(
-        (4..=16 * 1024 * 1024).contains(&size),
-        "Invalid connection table size"
+        status == 0 || status == 122,
+        "Could not read the connection table size ({status})"
     );
-    // u32 storage provides the alignment expected by MIB_*TABLE structs.
-    let mut words = vec![0u32; (size as usize).div_ceil(4)];
-    let status = unsafe { call(words.as_mut_ptr().cast(), &mut size, 0, family, class, 0) };
-    ensure!(
-        status == 0,
-        "Could not read the connection table ({status})"
-    );
-    let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size as usize) };
-    let count = words[0] as usize;
-    let stride = match (tcp, ipv4) {
+    for _ in 0..3 {
+        ensure!(
+            (4..=16 * 1024 * 1024).contains(&size),
+            "Invalid connection table size"
+        );
+        // u32 storage provides the alignment expected by MIB_*TABLE structs.
+        let mut words = vec![0u32; (size as usize).div_ceil(4)];
+        let status = unsafe { call(words.as_mut_ptr().cast(), &mut size, 0, family, class, 0) };
+        if status == 122 {
+            continue;
+        }
+        ensure!(
+            status == 0,
+            "Could not read the connection table ({status})"
+        );
+        ensure!(
+            (4..=words.len() * 4).contains(&(size as usize)),
+            "Invalid connection table length"
+        );
+        return Ok((words, size as usize));
+    }
+    bail!("The connection table is changing too quickly")
+}
+
+fn scan_owner_rows(
+    bytes: &[u8],
+    count: usize,
+    flow: FlowKey,
+    tcp: bool,
+    table_ipv4: bool,
+    exact: &mut OwnerMatch,
+    wildcard: &mut OwnerMatch,
+) -> Result<()> {
+    let stride = match (tcp, table_ipv4) {
         (true, true) => 24,
         (true, false) => 56,
         (false, true) => 12,
         (false, false) => 28,
     };
     ensure!(
-        4 + count * stride <= bytes.len(),
+        count <= (bytes.len() - 4) / stride,
         "Truncated connection table"
     );
-    let mut found = None;
+    let dual_stack_udp = !tcp && !table_ipv4 && flow.source.is_ipv4();
     for row in bytes[4..4 + count * stride].chunks_exact(stride) {
-        let (addr_offset, port_offset, pid_offset) = match (tcp, ipv4) {
+        let (addr_offset, port_offset, pid_offset) = match (tcp, table_ipv4) {
             (true, true) => (4, 8, 20),
             (true, false) => (0, 20, 52),
             (false, true) => (0, 4, 8),
             (false, false) => (0, 20, 24),
         };
-        let local = read_ip(row, addr_offset, ipv4);
+        if tcp {
+            let state_offset = if table_ipv4 { 0 } else { 48 };
+            let state = u32::from_ne_bytes(row[state_offset..state_offset + 4].try_into()?);
+            // Ignore CLOSED, LISTEN, TIME_WAIT (pid=0), and DELETE_TCB rows.
+            if !matches!(state, 3..=10) {
+                continue;
+            }
+        }
+        let local = read_ip(row, addr_offset, table_ipv4);
         let local_port = u16::from_be_bytes([row[port_offset], row[port_offset + 1]]);
-        if local_port != flow.source.port()
-            || (!local.is_unspecified() && local != flow.source.ip())
-        {
+        if local_port != flow.source.port() {
+            continue;
+        }
+        if dual_stack_udp {
+            if !local.is_unspecified() {
+                continue;
+            }
+        } else if !local.is_unspecified() && local != flow.source.ip() {
             continue;
         }
         if tcp {
-            let (remote_offset, remote_port_offset) = if ipv4 { (12, 16) } else { (24, 44) };
-            if read_ip(row, remote_offset, ipv4) != flow.destination.ip()
+            let (remote_offset, remote_port_offset) = if table_ipv4 { (12, 16) } else { (24, 44) };
+            if read_ip(row, remote_offset, table_ipv4) != flow.destination.ip()
                 || u16::from_be_bytes([row[remote_port_offset], row[remote_port_offset + 1]])
                     != flow.destination.port()
             {
@@ -290,18 +350,64 @@ fn owner_pid(flow: FlowKey, protocol: Protocol) -> Result<u32> {
             }
         }
         let pid = u32::from_ne_bytes(row[pid_offset..pid_offset + 4].try_into()?);
-        if let Some(other) = found {
-            ensure!(
-                other == pid,
-                "Multiple processes match the connection's local port"
-            );
+        if !dual_stack_udp && local == flow.source.ip() {
+            exact.record(pid);
+        } else {
+            wildcard.record(pid);
         }
-        found = Some(pid);
     }
-    match found {
-        Some(pid) => Ok(pid),
-        None => bail!("Could not identify the process that owns the connection"),
+    Ok(())
+}
+
+fn resolve_owner_match(exact: OwnerMatch, wildcard: OwnerMatch) -> Result<u32> {
+    match exact {
+        OwnerMatch::One(pid) => Ok(pid),
+        OwnerMatch::Conflict => bail!("Multiple processes match the connection's local port"),
+        OwnerMatch::None => match wildcard {
+            OwnerMatch::One(pid) => Ok(pid),
+            OwnerMatch::Conflict => bail!("Multiple processes match the connection's local port"),
+            OwnerMatch::None => bail!("Could not identify the process that owns the connection"),
+        },
     }
+}
+
+fn owner_pid(flow: FlowKey, protocol: Protocol) -> Result<u32> {
+    let tcp = protocol == Protocol::Tcp;
+    let ipv4 = flow.source.is_ipv4();
+    let mut exact = OwnerMatch::None;
+    let mut wildcard = OwnerMatch::None;
+    let (words, size) = query_owner_table(tcp, ipv4)?;
+    // query_owner_table validated 4 <= size <= words.len() * 4.
+    let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size) };
+    scan_owner_rows(
+        bytes,
+        words[0] as usize,
+        flow,
+        tcp,
+        ipv4,
+        &mut exact,
+        &mut wildcard,
+    )?;
+    // Windows dual-stack UDP sockets bound to [::]:port (IPV6_V6ONLY=0) appear
+    // only in the AF_INET6 table even when sending IPv4 datagrams.
+    if !tcp
+        && ipv4
+        && exact == OwnerMatch::None
+        && let Ok((v6_words, v6_size)) = query_owner_table(false, false)
+    {
+        let v6_bytes =
+            unsafe { std::slice::from_raw_parts(v6_words.as_ptr().cast::<u8>(), v6_size) };
+        let _ = scan_owner_rows(
+            v6_bytes,
+            v6_words[0] as usize,
+            flow,
+            false,
+            false,
+            &mut exact,
+            &mut wildcard,
+        );
+    }
+    resolve_owner_match(exact, wildcard)
 }
 
 fn read_ip(bytes: &[u8], at: usize, ipv4: bool) -> IpAddr {
@@ -478,5 +584,55 @@ mod snapshot_tests {
             };
             assert_eq!(rules::resolve(&config, &flow), crate::config::Action::Block);
         }
+    }
+
+    #[test]
+    fn tcp_owner_ignores_time_wait_and_udp_prefers_exact_ip_and_supports_dual_stack() {
+        let flow = FlowKey {
+            source: "192.0.2.10:5000".parse().unwrap(),
+            destination: "203.0.113.20:443".parse().unwrap(),
+        };
+        // TCP v4 table: one TIME_WAIT row (state=11, pid=0) and one ESTABLISHED row (state=5, pid=42).
+        let mut tcp_table = Vec::new();
+        tcp_table.extend_from_slice(&2u32.to_ne_bytes());
+        for (state, pid) in [(11u32, 0u32), (5u32, 42u32)] {
+            tcp_table.extend_from_slice(&state.to_ne_bytes());
+            tcp_table.extend_from_slice(&[192, 0, 2, 10]);
+            tcp_table.extend_from_slice(&[
+                5000u16.to_be_bytes()[0],
+                5000u16.to_be_bytes()[1],
+                0,
+                0,
+            ]);
+            tcp_table.extend_from_slice(&[203, 0, 113, 20]);
+            tcp_table.extend_from_slice(&[443u16.to_be_bytes()[0], 443u16.to_be_bytes()[1], 0, 0]);
+            tcp_table.extend_from_slice(&pid.to_ne_bytes());
+        }
+        let (mut exact, mut wildcard) = (OwnerMatch::None, OwnerMatch::None);
+        scan_owner_rows(&tcp_table, 2, flow, true, true, &mut exact, &mut wildcard).unwrap();
+        assert_eq!(resolve_owner_match(exact, wildcard).unwrap(), 42);
+
+        // UDP v4 table: wildcard 0.0.0.0:5000 (pid=10) + exact 192.0.2.10:5000 (pid=20) -> exact wins.
+        let mut udp_v4 = Vec::new();
+        udp_v4.extend_from_slice(&2u32.to_ne_bytes());
+        for (ip, pid) in [([0, 0, 0, 0], 10u32), ([192, 0, 2, 10], 20u32)] {
+            udp_v4.extend_from_slice(&ip);
+            udp_v4.extend_from_slice(&[5000u16.to_be_bytes()[0], 5000u16.to_be_bytes()[1], 0, 0]);
+            udp_v4.extend_from_slice(&pid.to_ne_bytes());
+        }
+        let (mut exact, mut wildcard) = (OwnerMatch::None, OwnerMatch::None);
+        scan_owner_rows(&udp_v4, 2, flow, false, true, &mut exact, &mut wildcard).unwrap();
+        assert_eq!(resolve_owner_match(exact, wildcard).unwrap(), 20);
+
+        // Dual-stack IPv6 UDP socket [::]:5000 (pid=77) sending IPv4 packet -> matches wildcard.
+        let mut udp_v6 = Vec::new();
+        udp_v6.extend_from_slice(&1u32.to_ne_bytes());
+        udp_v6.extend_from_slice(&[0u8; 16]); // ::
+        udp_v6.extend_from_slice(&0u32.to_ne_bytes()); // scope_id
+        udp_v6.extend_from_slice(&[5000u16.to_be_bytes()[0], 5000u16.to_be_bytes()[1], 0, 0]);
+        udp_v6.extend_from_slice(&77u32.to_ne_bytes());
+        let (mut exact, mut wildcard) = (OwnerMatch::None, OwnerMatch::None);
+        scan_owner_rows(&udp_v6, 1, flow, false, false, &mut exact, &mut wildcard).unwrap();
+        assert_eq!(resolve_owner_match(exact, wildcard).unwrap(), 77);
     }
 }

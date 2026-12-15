@@ -128,9 +128,13 @@ impl Close {
         protocol: Protocol,
         stamp: i64,
     ) -> bool {
+        let ip_matches = source.ip() == self.source.ip()
+            || (self.source.ip().is_unspecified()
+                && (self.source.is_ipv4() == source.is_ipv4()
+                    || (!self.tcp && self.source.is_ipv6() && source.is_ipv4())));
         (protocol == Protocol::Tcp) == self.tcp
             && source.port() == self.source.port()
-            && (self.source.ip().is_unspecified() || source.ip() == self.source.ip())
+            && ip_matches
             && (self.destination.port() == 0 || destination == self.destination)
             && (stamp == 0 || self.stamp >= stamp)
     }
@@ -471,10 +475,7 @@ impl Connections {
                 .recent_closes
                 .iter()
                 .rev()
-                .any(|close| {
-                    close.source.is_ipv4() == source.is_ipv4()
-                        && close.matches_flow(source, destination, protocol, stamp)
-                })
+                .any(|close| close.matches_flow(source, destination, protocol, stamp))
     }
 
     pub fn close_socket(

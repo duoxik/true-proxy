@@ -3,6 +3,16 @@ use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetA
 
 /// Native modal picker on the UI thread. No shell, CWD change or recent-file entry.
 pub fn choose_executable() -> Result<Option<String>> {
+    // OFN_NOCHANGEDIR is ignored by GetOpenFileNameW on Windows; save and restore CWD explicitly.
+    struct RestoreCwd(Option<std::path::PathBuf>);
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.0 {
+                let _ = std::env::set_current_dir(dir);
+            }
+        }
+    }
+    let _restore_cwd = RestoreCwd(std::env::current_dir().ok());
     let mut buffer = vec![0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

@@ -301,6 +301,9 @@ pub fn stage_directory(root: &Path) -> Result<PathBuf> {
     );
     let id = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let directory = root.join(format!("true-proxy-update-{id}-{}", std::process::id()));
+    #[cfg(windows)]
+    crate::platform::windows::update::create_private_dir(&directory)?;
+    #[cfg(not(windows))]
     fs::create_dir(&directory)?;
     Ok(directory)
 }

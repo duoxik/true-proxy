@@ -207,10 +207,18 @@ pub fn release_for_version(version: &str, hpwnr: bool) -> Result<Release> {
 fn decoder_manifest_verifies_the_exe_and_rejects_downgrades_without_downloading() -> Result<()> {
     let stage = Stage::new(&std::env::temp_dir(), "true-proxy-decoder-record")?;
     assert!(hpwnr_installation(&stage.path)?.is_none());
-    let source = std::env::current_exe()?;
-    let sha256 = hash_file(&source)?;
+    // Minimal valid PE x64 executable header (avoids copying a >64 MiB GNU debug test binary).
+    let mut pe = vec![0u8; 88];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+    pe[64..68].copy_from_slice(b"PE\0\0");
+    pe[68..70].copy_from_slice(&[0x64, 0x86]);
+    pe[86..88].copy_from_slice(&2u16.to_le_bytes());
+    let fixture = stage.path.join("fixture.exe");
+    fs::write(&fixture, &pe)?;
+    let sha256 = hash_file(&fixture)?;
     let executable = stage.path.join(format!("hpwnr-{sha256}.exe"));
-    fs::copy(&source, &executable)?;
+    fs::rename(&fixture, &executable)?;
     write_record(
         &stage.path.join(HPWNR_MANIFEST),
         &DecoderRecord {

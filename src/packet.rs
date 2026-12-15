@@ -124,6 +124,92 @@ impl Packet {
         })
     }
 
+    /// First fragment (offset 0, MF=1) of an outbound fragmented UDP datagram.
+    /// Full payload reassembly is not performed, but the UDP 4-tuple is present
+    /// in fragment 1 so DNS, Local Network, and Direct rules can pass it safely.
+    pub fn parse_udp_fragment_head(bytes: &[u8]) -> Option<FlowKey> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let (source, destination, offset, length) = match bytes[0] >> 4 {
+            4 => {
+                if bytes.len() < 20 {
+                    return None;
+                }
+                let offset = (bytes[0] as usize & 15) * 4;
+                let length = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+                if offset < 20 || length < offset || length > bytes.len() || bytes[9] != 17 {
+                    return None;
+                }
+                let frag = u16::from_be_bytes([bytes[6], bytes[7]]);
+                // Require fragment offset == 0 and More Fragments (MF) == 1.
+                if (frag & 0x1fff) != 0 || (frag & 0x2000) == 0 {
+                    return None;
+                }
+                (
+                    IpAddr::V4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15])),
+                    IpAddr::V4(Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19])),
+                    offset,
+                    length,
+                )
+            }
+            6 => {
+                if bytes.len() < 40 {
+                    return None;
+                }
+                let length = 40 + u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+                if length > bytes.len() {
+                    return None;
+                }
+                let mut next = bytes[6];
+                let mut offset = 40;
+                for _ in 0..8 {
+                    if ![0, 43, 60].contains(&next) {
+                        break;
+                    }
+                    if offset + 2 > length {
+                        return None;
+                    }
+                    let size = (bytes[offset + 1] as usize + 1) * 8;
+                    next = bytes[offset];
+                    offset += size;
+                    if offset > length {
+                        return None;
+                    }
+                }
+                if next != 44 || offset + 8 > length {
+                    return None;
+                }
+                let frag_next = bytes[offset];
+                let frag_field = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]);
+                // Require fragment offset == 0, M flag == 1, and next header == UDP (17).
+                if frag_next != 17 || (frag_field >> 3) != 0 || (frag_field & 1) == 0 {
+                    return None;
+                }
+                (
+                    IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?)),
+                    IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).ok()?)),
+                    offset + 8,
+                    length,
+                )
+            }
+            _ => return None,
+        };
+        if offset + 8 > length {
+            return None;
+        }
+        Some(FlowKey {
+            source: SocketAddr::new(
+                source,
+                u16::from_be_bytes([bytes[offset], bytes[offset + 1]]),
+            ),
+            destination: SocketAddr::new(
+                destination,
+                u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]),
+            ),
+        })
+    }
+
     pub fn payload<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
         &bytes[self.payload_offset..self.length]
     }
@@ -284,5 +370,11 @@ mod tests {
         let mut b = udp_reply(f, b"x").unwrap();
         b[6] = 0x20;
         assert!(Packet::parse(&b).is_err());
+        let head = Packet::parse_udp_fragment_head(&b).unwrap();
+        assert_eq!(head.source, f.destination);
+        assert_eq!(head.destination, f.source);
+        // Non-zero fragment offset must not be treated as fragment 1.
+        b[7] = 1;
+        assert!(Packet::parse_udp_fragment_head(&b).is_none());
     }
 }

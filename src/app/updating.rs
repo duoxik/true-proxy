@@ -114,12 +114,8 @@ pub fn wire(
             if ui.get_update_busy() {
                 return;
             }
-            if ui.get_busy() {
-                return;
-            }
             if tx.try_send(Command::Install).is_ok() {
                 ui.set_update_busy(true);
-                ui.set_busy(true);
                 ui.set_update_text("Preparing to download, install and restart…".into());
             }
         }
@@ -196,7 +192,14 @@ pub fn wire(
                     })();
                     match result {
                         Ok(()) => { let _ = slint::invoke_from_event_loop(|| { let _ = slint::quit_event_loop(); }); break; }
-                        Err(error) => post(&weak, move |ui| { ui.set_busy(false); ui.set_update_busy(false); ui.set_update_text(format!("Could not prepare the update: {error:#}").into()); }),
+                        Err(error) => {
+                            staged = None;
+                            post(&weak, move |ui| {
+                                ui.set_update_busy(false);
+                                ui.set_update_ready(false);
+                                ui.set_update_text(format!("Could not prepare the update: {error:#}").into());
+                            });
+                        }
                     }
                 }
             }

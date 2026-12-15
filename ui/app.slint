@@ -195,20 +195,22 @@ component FallbackSelector inherits ActionButton {
     accessible-expanded: menu.is-open;
     clicked => { root.proxy-open = false; menu.show(); }
     function choose-route(kind: int, proxy-id: string) { if root.enabled { root.selected(kind, proxy-id); } menu.close(); }
-    menu := PopupWindow { x: root.width - self.width; y: root.absolute-position.y >= self.height + 6px ? -self.height - 6px : root.height + 6px; width: 260px; height: max(126px, min(root.proxies.length, 7) * 38px + 12px);
+    menu := PopupWindow {
+        property <bool> opens-up: root.absolute-position.y >= self.height + 6px;
+        x: root.width - self.width; y: self.opens-up ? -self.height - 6px : root.height + 6px; width: 260px; height: max(126px, min(root.proxies.length, 7) * 38px + 12px);
         close-policy: close-on-click-outside;
         forward-focus: menu-focus;
         menu-focus := FocusScope {
             key-pressed(event) => { if event.text == Key.Escape { menu.close(); return accept; } if event.text == Key.LeftArrow { root.proxy-open = false; return accept; } return reject; }
             TouchArea { clicked => { menu.close(); } }
-            Rectangle { x: 0px; y: menu.height - self.height; width: (menu.width - 6px) / 2; height: 126px; border-radius: Theme.radius-medium; border-width: 1px; border-color: Theme.border; background: Theme.sidebar;
+            Rectangle { x: 0px; y: menu.opens-up ? menu.height - self.height : 0px; width: (menu.width - 6px) / 2; height: 126px; border-radius: Theme.radius-medium; border-width: 1px; border-color: Theme.border; background: Theme.sidebar;
                 VerticalLayout { padding: 6px; spacing: 0px; alignment: start;
                     RouteChoice { label: "Direct"; accessible-label: "Route: Direct"; enabled: root.enabled; hovered => { root.proxy-open = false; } clicked => { root.choose-route(0, ""); } }
                     RouteChoice { label: "Block"; accessible-label: "Route: Block"; enabled: root.enabled; hovered => { root.proxy-open = false; } clicked => { root.choose-route(1, ""); } }
                     RouteChoice { label: "Proxy"; accessible-label: "Route: Proxy"; submenu: true; enabled: root.enabled && root.proxies.length > 0; hovered => { root.proxy-open = true; } clicked => { root.proxy-open = true; } }
                 }
             }
-            if root.proxy-open && root.proxies.length > 0: Rectangle { x: (menu.width + 6px) / 2; y: menu.height - self.height; width: (menu.width - 6px) / 2; height: min(root.proxies.length, 7) * 38px + 12px; border-radius: Theme.radius-medium; border-width: 1px; border-color: Theme.border; background: Theme.sidebar;
+            if root.proxy-open && root.proxies.length > 0: Rectangle { x: (menu.width + 6px) / 2; y: menu.opens-up ? menu.height - self.height : 0px; width: (menu.width - 6px) / 2; height: min(root.proxies.length, 7) * 38px + 12px; border-radius: Theme.radius-medium; border-width: 1px; border-color: Theme.border; background: Theme.sidebar;
                 ScrollView { horizontal-scrollbar-policy: always-off; content-width: self.visible-width; content-height: proxy-menu-content.preferred-height;
                     proxy-menu-content := VerticalLayout { padding: 6px; spacing: 0px; alignment: start;
                         for proxy in root.proxies: RouteChoice { label: proxy.name; accessible-label: "SOCKS proxy: " + proxy.name; enabled: root.enabled; clicked => { root.choose-route(2, proxy.id); } }
@@ -1556,7 +1558,7 @@ export component MainWindow inherits Window {
             VerticalLayout { padding: 16px; spacing: 11px;
                 DialogHeader { title: "Running Applications"; subtitle: "Choose applications for this routing rule"; icon: "app"; close => { root.process-picker = false; } }
                 HorizontalLayout { spacing: 8px; Field { placeholder: "Search processes"; icon: "search"; value <=> root.process-query; edited => { root.filter-processes(); } } ActionButton { label: root.processes-busy ? "Loading…" : "Refresh"; icon: "refresh"; enabled: !root.processes-busy; clicked => { root.refresh-processes(); } } }
-                ThemedCheckBox { text: "Use the full executable path"; min-width: 0px; checked <=> root.process-by-path; }
+                ThemedCheckBox { text: "Use the full executable path"; min-width: 0px; checked <=> root.process-by-path; toggled => { root.filter-processes(); } }
                 process-list := ScrollView {
                     horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
                     content-height: max(self.visible-height, process-content.preferred-height);

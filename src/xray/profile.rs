@@ -901,7 +901,15 @@ fn parse_node(line: &str) -> Result<Node> {
         "The VLESS link must contain a valid UUID"
     );
     let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
-    let field = |key, default| query.get(key).map_or(default, String::as_str);
+    // Panels often emit empty query parameters (e.g. headerType=&encryption=&sni=&fp=);
+    // treat empty strings the same as omitted defaults.
+    let field = |key, default| {
+        query
+            .get(key)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(default)
+    };
     let security = field("security", "");
     ensure!(
         matches!(field("type", "tcp"), "tcp" | "raw")
@@ -955,10 +963,10 @@ fn parse_node(line: &str) -> Result<Node> {
     };
     let name = url
         .fragment()
-        .and_then(|fragment| {
-            url::form_urlencoded::parse(fragment.as_bytes())
-                .next()
-                .map(|(name, _)| name.into_owned())
+        .map(|fragment| {
+            percent_encoding::percent_decode_str(fragment)
+                .decode_utf8_lossy()
+                .into_owned()
         })
         .unwrap_or_default()
         .chars()
@@ -968,12 +976,13 @@ fn parse_node(line: &str) -> Result<Node> {
     if host.is_empty() || host.len() > 253 {
         bail!("Invalid VLESS server address");
     }
+    let fallback_name: String = host.chars().take(80).collect();
     Ok(Node {
         source_id: query
             .get("profileId")
             .filter(|id| !id.trim().is_empty())
             .cloned(),
-        name: if name.is_empty() { host.clone() } else { name },
+        name: if name.is_empty() { fallback_name } else { name },
         host: host.clone(),
         port,
         outbound: json!({
@@ -1522,5 +1531,24 @@ mod tests {
         ] {
             assert!(parse_dns(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn vless_parser_handles_empty_defaults_fragment_symbols_and_long_hostnames() {
+        let link = "vless://11111111-2222-3333-4444-555555555555@vpn.example.com:443?type=&headerType=&encryption=&security=tls&sni=&fp=#A+B&C=D%20%F0%9F%87%A9%F0%9F%87%AA";
+        let node = parse_node(link).unwrap();
+        assert_eq!(node.name, "A+B&C=D 🇩🇪");
+        assert_eq!(
+            node.outbound["streamSettings"]["tlsSettings"]["serverName"],
+            "vpn.example.com"
+        );
+
+        let long_host = format!("{}.{}.example.com", "a".repeat(50), "b".repeat(50));
+        let long_link = format!(
+            "vless://11111111-2222-3333-4444-555555555555@{long_host}:443?security=tls&sni=vpn.example.com"
+        );
+        let long_node = parse_node(&long_link).unwrap();
+        assert_eq!(long_node.name.chars().count(), 80);
+        assert_eq!(long_node.host, long_host);
     }
 }

@@ -3,7 +3,8 @@ use anyhow::{Result, bail, ensure};
 use std::path::Path;
 
 pub fn entries(kind: i32, input: &str) -> Result<Vec<String>> {
-    let separator = |c| c == '\n' || c == ';' || (kind != 1 && c == ',');
+    // Full executable paths (kind == 1) may legitimately contain ';' or ','.
+    let separator = |c| c == '\n' || (kind != 1 && (c == ';' || c == ','));
     input
         .split(separator)
         .map(str::trim)
@@ -105,5 +106,10 @@ mod tests {
             ["1.2.3.4/32", "10.0.0.0/8"]
         );
         assert!(entries(4, "443, 9000-8000").is_err());
+        #[cfg(windows)]
+        assert_eq!(
+            entries(1, r"C:\Apps;Test\tool,v1.exe").unwrap(),
+            [r"C:\Apps;Test\tool,v1.exe"]
+        );
     }
 }

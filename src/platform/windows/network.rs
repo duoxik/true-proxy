@@ -264,6 +264,7 @@ mod tests {
             }),
             dns_check: now,
             record: Some(record.clone()),
+            blocked_preexisting: false,
         };
         let live = HashMap::from([(flow, 10)]);
         let closed = HashMap::new();
@@ -515,6 +516,7 @@ struct Decision {
     owner: Option<process::Process>,
     dns_check: Instant,
     record: Option<Connection>,
+    blocked_preexisting: bool,
 }
 impl Decision {
     fn unattributed(initial_sequence: u32, now: Instant) -> Self {
@@ -527,6 +529,7 @@ impl Decision {
             owner: None,
             dns_check: now,
             record: None,
+            blocked_preexisting: false,
         }
     }
 
@@ -545,7 +548,12 @@ impl Decision {
         now: Instant,
         owners: Option<&HashMap<FlowKey, u32>>,
     ) -> bool {
-        now.duration_since(self.last) < Duration::from_secs(900)
+        let idle_limit = if tcp {
+            Duration::from_secs(900)
+        } else {
+            Duration::from_secs(90)
+        };
+        now.duration_since(self.last) < idle_limit
             || (tcp
                 && (Self::active_mapping(flow, table)
                     // A failed owner-table query must not reroute an established
@@ -636,6 +644,44 @@ pub struct Network {
     monitor: Option<SocketMonitor>,
 }
 
+async fn resolve_proxy_host(host: &str, port: u16) -> Result<IpAddr> {
+    let mut addresses = Vec::new();
+    for address in timeout(
+        Duration::from_secs(8),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .context("Proxy address resolution timed out")??
+    {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    let first = *addresses
+        .first()
+        .context("Could not resolve the proxy's IP address")?;
+    if addresses.len() == 1 {
+        return Ok(first.ip());
+    }
+    // Dual-stack names (especially "localhost" -> [::1], 127.0.0.1 on Windows)
+    // may only listen on one IP family. Prefer the address that actually accepts TCP.
+    if let Ok(Ok(stream)) = timeout(
+        Duration::from_secs(2),
+        TcpStream::connect(addresses.as_slice()),
+    )
+    .await
+        && let Ok(peer) = stream.peer_addr()
+    {
+        return Ok(peer.ip());
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        && let Some(v4) = addresses.iter().find(|addr| addr.is_ipv4())
+    {
+        return Ok(v4.ip());
+    }
+    Ok(first.ip())
+}
+
 impl Network {
     pub fn start(
         mut config: Config,
@@ -646,19 +692,26 @@ impl Network {
             .worker_threads(2)
             .enable_all()
             .build()?;
+        let mut active_proxy_ids = HashSet::<String>::new();
+        if let Action::Proxy(id) = &config.default_action {
+            active_proxy_ids.insert(id.clone());
+        }
+        for rule in &config.rules {
+            if rule.enabled
+                && let Action::Proxy(id) = &rule.action
+            {
+                active_proxy_ids.insert(id.clone());
+            }
+        }
         // Resolve proxy hostnames before interception to prevent recursive bootstrap DNS.
         runtime.block_on(async {
             for proxy in &mut config.proxies {
                 if proxy.host.parse::<IpAddr>().is_err() {
-                    let address = timeout(
-                        Duration::from_secs(8),
-                        tokio::net::lookup_host((proxy.host.as_str(), proxy.port)),
-                    )
-                    .await
-                    .context("Proxy address resolution timed out")??
-                    .next()
-                    .context("Could not resolve the proxy's IP address")?;
-                    proxy.host = address.ip().to_string();
+                    match resolve_proxy_host(&proxy.host, proxy.port).await {
+                        Ok(ip) => proxy.host = ip.to_string(),
+                        Err(error) if active_proxy_ids.contains(&proxy.id) => return Err(error),
+                        Err(_) => {}
+                    }
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -817,9 +870,48 @@ fn capture(context: CaptureContext) -> Result<()> {
         .rules
         .iter()
         .any(|rule| rule.enabled && (!rule.domains.is_empty() || !rule.domain_suffixes.is_empty()));
+    let proxy_ips: HashSet<IpAddr> = config
+        .proxies
+        .iter()
+        .filter_map(|proxy| proxy.host.parse::<IpAddr>().ok())
+        .collect();
     let mut synthetic = 10000u16;
     let mut cleanup = Instant::now();
     let mut last_attribution_miss = Instant::now() - Duration::from_secs(10);
+    let mut last_send_error = Instant::now() - Duration::from_secs(10);
+    let mut consecutive_send_errors = 0u32;
+    let mut handle_send = |result: Result<()>, context: &str| -> Result<()> {
+        match result {
+            Ok(()) => {
+                consecutive_send_errors = 0;
+                Ok(())
+            }
+            Err(_) if stopping.load(Ordering::Acquire) => Ok(()),
+            Err(error) => {
+                consecutive_send_errors += 1;
+                stats.blocked.fetch_add(1, Ordering::Relaxed);
+                let now = Instant::now();
+                if now.duration_since(last_send_error) >= Duration::from_secs(5) {
+                    stats.log(
+                        LogSource::Backend,
+                        LogLevel::Error,
+                        "",
+                        "",
+                        "",
+                        format!("{context}: {error:#}"),
+                    );
+                    last_send_error = now;
+                }
+                // Drop transient single-packet failures (e.g. stale interface index after roam),
+                // but still surface a broken WinDivert handle if failures persist.
+                if consecutive_send_errors >= 32 {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    };
     while !stopping.load(Ordering::Acquire) {
         if ready.is_empty() && !pending.is_empty() {
             ready.extend(pending.poll(Instant::now(), |flow, tcp| {
@@ -851,6 +943,43 @@ fn capture(context: CaptureContext) -> Result<()> {
         let packet = match Packet::parse(bytes) {
             Ok(packet) => packet,
             Err(_) => {
+                // Outbound IP-fragmented UDP (> MTU) delivers fragment 1 (with UDP header)
+                // here while subsequent fragments bypass the filter. Pass DNS, Local Network,
+                // own process, and Direct flows without leaking Proxy/Block traffic.
+                if address.outbound()
+                    && let Some(flow) = Packet::parse_udp_fragment_head(bytes)
+                {
+                    let allow_direct = flow.destination.port() == 53
+                        || crate::local_network::contains(
+                            &config.local_networks,
+                            flow.destination.ip(),
+                        )
+                        || process::identify(flow, Protocol::Udp).is_ok_and(|owner| {
+                            if owner.pid == std::process::id() {
+                                return true;
+                            }
+                            if let Some((_, allowed)) = stats.xray_bypass.classify(
+                                owner.pid,
+                                flow.destination,
+                                Protocol::Udp,
+                            ) {
+                                return allowed;
+                            }
+                            let names = domains.lock().unwrap().lookup(flow.destination.ip());
+                            let candidate = Flow {
+                                process_name: &owner.name,
+                                process_path: &owner.path,
+                                destination: flow.destination,
+                                protocol: Protocol::Udp,
+                                domains: &names,
+                            };
+                            rules::resolve(&config, &candidate) == Action::Direct
+                        });
+                    if allow_direct {
+                        handle_send(device.send(bytes, &address), "Packet reinjection failed")?;
+                        continue;
+                    }
+                }
                 stats.blocked.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -877,7 +1006,7 @@ fn capture(context: CaptureContext) -> Result<()> {
                     }
                 }
             }
-            device.send(bytes, &address)?;
+            handle_send(device.send(bytes, &address), "DNS reply reinjection failed")?;
             continue;
         }
         if packet.is_dhcp_client_request(bytes) {
@@ -885,7 +1014,7 @@ fn capture(context: CaptureContext) -> Result<()> {
             // an IP Helper owner, even when the ordinary flow cache is full.
             // Keep this narrow: validated DHCP client messages, never all LAN,
             // all System traffic, or every UDP datagram to a DHCP server port.
-            device.send(bytes, &address)?;
+            handle_send(device.send(bytes, &address), "DHCP reinjection failed")?;
             continue;
         }
         if packet.flow.destination.port() == 53 {
@@ -898,7 +1027,7 @@ fn capture(context: CaptureContext) -> Result<()> {
             if packet.is_syn() {
                 tcp_dns.remove(&packet.flow);
             }
-            device.send(bytes, &address)?;
+            handle_send(device.send(bytes, &address), "DNS reinjection failed")?;
             continue;
         }
         // Reflected listener replies are translated back into the application's original tuple.
@@ -918,7 +1047,7 @@ fn capture(context: CaptureContext) -> Result<()> {
                     n.original.destination.port(),
                     n.original.source.port(),
                 );
-                device.reflect(bytes, &mut address)?;
+                handle_send(device.reflect(bytes, &mut address), "TCP reflection failed")?;
                 continue;
             }
         }
@@ -1006,7 +1135,9 @@ fn capture(context: CaptureContext) -> Result<()> {
         };
         if decisions.get(&key).is_some_and(|d| {
             d.stamp != stamp
-                || (tcp && packet.is_syn() && d.initial_sequence != packet.tcp_sequence)
+                || (tcp
+                    && packet.is_syn()
+                    && (d.blocked_preexisting || d.initial_sequence != packet.tcp_sequence))
                 || d.xray_generation
                     .is_some_and(|generation| generation != stats.xray_bypass.generation())
         }) {
@@ -1015,10 +1146,13 @@ fn capture(context: CaptureContext) -> Result<()> {
             {
                 record.finish(Status::Closed, "New connection on the same endpoints");
             }
-            udp.cleanup();
-            let mut table = nat.lock().unwrap();
-            if let Some(reflected) = table.original.remove(&packet.flow) {
-                table.reflected.remove(&reflected);
+            if !tcp {
+                udp.cleanup();
+            } else {
+                let mut table = nat.lock().unwrap();
+                if let Some(reflected) = table.original.remove(&packet.flow) {
+                    table.reflected.remove(&reflected);
+                }
             }
         }
         let action = if let Some(d) = decisions.get_mut(&key) {
@@ -1116,7 +1250,7 @@ fn capture(context: CaptureContext) -> Result<()> {
                         );
                         last_attribution_miss = now;
                     }
-                    device.send(bytes, &address)?;
+                    handle_send(device.send(bytes, &address), "Packet reinjection failed")?;
                     continue;
                 }
                 None => match local_misses.classify(
@@ -1136,10 +1270,22 @@ fn capture(context: CaptureContext) -> Result<()> {
                 ) {
                     NewFlowOwner::Identified(owner) => owner,
                     NewFlowOwner::LocalDirect => {
-                        device.send(bytes, &address)?;
+                        handle_send(device.send(bytes, &address), "Local reinjection failed")?;
                         continue;
                     }
                     NewFlowOwner::Capacity => {
+                        // Never block True Proxy's own connections to remote SOCKS5 servers
+                        // even when the ordinary flow cache is saturated.
+                        if proxy_ips.contains(&packet.flow.destination.ip())
+                            && process::identify(packet.flow, packet.protocol)
+                                .is_ok_and(|owner| owner.pid == std::process::id())
+                        {
+                            handle_send(
+                                device.send(bytes, &address),
+                                "Proxy control reinjection failed",
+                            )?;
+                            continue;
+                        }
                         stats.blocked.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -1233,7 +1379,23 @@ fn capture(context: CaptureContext) -> Result<()> {
                 && tcp
             {
                 // Do not take over a TCP connection established before interception began.
+                // Cache the block so subsequent retransmissions do not rescan IP Helper;
+                // a fresh SYN on the same 4-tuple invalidates blocked_preexisting immediately.
                 if needs_syn {
+                    decisions.insert(
+                        key,
+                        Decision {
+                            action: Action::Block,
+                            xray_generation: managed_xray.map(|(generation, _)| generation),
+                            last: now,
+                            stamp,
+                            initial_sequence: packet.tcp_sequence,
+                            owner: Some(owner),
+                            dns_check: now,
+                            record: None,
+                            blocked_preexisting: true,
+                        },
+                    );
                     stats.blocked.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -1291,6 +1453,7 @@ fn capture(context: CaptureContext) -> Result<()> {
                     owner: Some(owner),
                     dns_check: now,
                     record,
+                    blocked_preexisting: false,
                 },
             );
             action
@@ -1325,7 +1488,9 @@ fn capture(context: CaptureContext) -> Result<()> {
             }
         }
         match action {
-            Action::Direct => device.send(bytes, &address)?,
+            Action::Direct => {
+                handle_send(device.send(bytes, &address), "Direct reinjection failed")?;
+            }
             Action::Block => {
                 stats.blocked.fetch_add(1, Ordering::Relaxed);
             }
@@ -1346,7 +1511,7 @@ fn capture(context: CaptureContext) -> Result<()> {
                         reflected.destination.port(),
                         reflected.source.port(),
                     );
-                    device.reflect(bytes, &mut address)?;
+                    handle_send(device.reflect(bytes, &mut address), "TCP reflection failed")?;
                 } else {
                     stats.blocked.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1387,13 +1552,34 @@ async fn accept_loop(
     config: Arc<Config>,
     stats: Arc<Statistics>,
 ) {
-    while let Ok((stream, peer)) = listener.accept().await {
+    let mut last_error = Instant::now() - Duration::from_secs(10);
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                let now = Instant::now();
+                if now.duration_since(last_error) >= Duration::from_secs(5) {
+                    stats.log(
+                        LogSource::Backend,
+                        LogLevel::Error,
+                        "",
+                        "",
+                        "",
+                        format!("TCP listener accept error: {error}"),
+                    );
+                    last_error = now;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+        };
         let Ok(local) = stream.local_addr() else {
             continue;
         };
+        // Strip IPv6 scope_id/flowinfo so link-local connections match packet-derived NAT keys.
         let key = FlowKey {
-            source: local,
-            destination: peer,
+            source: SocketAddr::new(local.ip(), local.port()),
+            destination: SocketAddr::new(peer.ip(), peer.port()),
         };
         let mapping = nat.lock().unwrap().reflected.get(&key).cloned();
         if let Some(mapping) = mapping {

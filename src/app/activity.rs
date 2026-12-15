@@ -129,10 +129,8 @@ pub fn wire(ui: &MainWindow, statistics: Arc<Statistics>, preferences_path: Opti
         if let Some(ui) = weak.upgrade() {
             let monitor = ui.global::<ConnectionMonitor>();
             let mut expanded = routing::values(monitor.get_expanded_processes());
-            if let Some(index) = expanded
-                .iter()
-                .position(|old| old.eq_ignore_ascii_case(&name))
-            {
+            let target = name.to_lowercase();
+            if let Some(index) = expanded.iter().position(|old| old.to_lowercase() == target) {
                 expanded.remove(index);
             } else {
                 expanded.push(name.to_string());
@@ -176,6 +174,7 @@ pub fn render(ui: &MainWindow, statistics: &Statistics) {
         .map(|p| (p.name.to_lowercase(), p))
         .collect::<BTreeMap<_, _>>();
     let mut groups = BTreeMap::<String, Vec<Snapshot>>::new();
+    let mut other_names = HashSet::<String>::new();
     for row in &rows {
         let mut key = row.info.process.to_lowercase();
         if (!query.is_empty() && !key.contains(&query))
@@ -185,16 +184,29 @@ pub fn render(ui: &MainWindow, statistics: &Statistics) {
             continue;
         }
         if groups.len() >= 511 && !groups.contains_key(&key) {
+            other_names.insert(key);
             key = "\0other".into();
         }
         groups.entry(key).or_default().push(row.clone());
     }
+    let (other_uploaded, other_downloaded) = other_names.iter().fold((0u64, 0u64), |(u, d), k| {
+        counters.get(k).map_or((u, d), |p| {
+            (u.saturating_add(p.uploaded), d.saturating_add(p.downloaded))
+        })
+    });
     let mut summaries = groups
         .into_iter()
         .map(|(key, rows)| {
             let active = rows.iter().filter(|r| !r.status.finished()).count();
-            let counters = counters.get(&key);
-            let icon = if key == "\0other" {
+            let is_other = key == "\0other";
+            let (uploaded_bytes, downloaded_bytes) = if is_other {
+                (other_uploaded, other_downloaded)
+            } else {
+                counters
+                    .get(&key)
+                    .map_or((0, 0), |p| (p.uploaded, p.downloaded))
+            };
+            let icon = if is_other {
                 slint::Image::default()
             } else {
                 let representative = rows
@@ -206,8 +218,9 @@ pub fn render(ui: &MainWindow, statistics: &Statistics) {
                     representative.info.pid as i32,
                 )
             };
+            let expanded_key = if is_other { "other processes" } else { &key };
             ProcessSummary {
-                name: if key == "\0other" {
+                name: if is_other {
                     "Other processes".into()
                 } else {
                     rows[0].info.process.clone().into()
@@ -215,9 +228,9 @@ pub fn render(ui: &MainWindow, statistics: &Statistics) {
                 icon,
                 active: active as i32,
                 events: rows.len() as i32,
-                expanded: expanded.contains(&key),
-                uploaded: bytes(counters.map_or(0, |p| p.uploaded)).into(),
-                downloaded: bytes(counters.map_or(0, |p| p.downloaded)).into(),
+                expanded: expanded.contains(expanded_key),
+                uploaded: bytes(uploaded_bytes).into(),
+                downloaded: bytes(downloaded_bytes).into(),
                 connections: model(
                     rows.into_iter()
                         .map(|r| LogRow {

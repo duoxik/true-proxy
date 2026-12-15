@@ -13,7 +13,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
+
+const MAX_CLOSED_PORTS: usize = 8192;
+const CLOSE_RETENTION: Duration = Duration::from_secs(120);
+const CLOSE_PRESSURE_RETENTION: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Generations {
@@ -21,10 +26,10 @@ struct Generations {
     ports: HashMap<(u32, IpAddr, u16, bool), Closed>,
 }
 
-#[derive(Default)]
 struct Closed {
     generation: u64,
     stamp: i64,
+    recorded_at: Instant,
 }
 
 pub struct SocketMonitor {
@@ -52,10 +57,23 @@ impl SocketGenerations {
         let wildcard = g
             .ports
             .get(&(pid, Self::wildcard(flow), flow.source.port(), tcp));
+        // A dual-stack IPv6 UDP socket ([::]:port) can emit IPv4 datagrams.
+        let dual_stack = if !tcp && flow.source.is_ipv4() {
+            g.ports.get(&(
+                pid,
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                flow.source.port(),
+                false,
+            ))
+        } else {
+            None
+        };
         (
             g.epoch,
             exact.map_or(0, |e| e.generation),
-            wildcard.map_or(0, |e| e.generation),
+            wildcard
+                .map_or(0, |e| e.generation)
+                .wrapping_add(dual_stack.map_or(0, |e| e.generation)),
         )
     }
     pub fn stamp(&self, pid: u32, flow: FlowKey, tcp: bool) -> (u64, u64, u64) {
@@ -71,39 +89,58 @@ impl SocketGenerations {
         if birth <= 0 {
             return Self::read_stamp(&g, pid, flow, false) == generation;
         }
-        [
-            (flow.source.ip(), generation.1),
-            (Self::wildcard(flow), generation.2),
-        ]
-        .into_iter()
-        .all(|(ip, previous)| {
+        let check = |ip: IpAddr, previous: Option<u64>| {
             g.ports
                 .get(&(pid, ip, flow.source.port(), false))
                 .is_none_or(|closed| {
                     if closed.stamp > 0 {
                         birth > closed.stamp
-                    } else {
+                    } else if let Some(previous) = previous {
                         closed.generation == previous
+                    } else {
+                        Self::read_stamp(&g, pid, flow, false).2 == generation.2
                     }
                 })
-        })
+        };
+        check(flow.source.ip(), Some(generation.1))
+            && check(Self::wildcard(flow), None)
+            && (!flow.source.is_ipv4() || check(IpAddr::V6(Ipv6Addr::UNSPECIFIED), None))
     }
     pub fn closed(&self, event: &SocketClose) {
+        self.closed_at(event, Instant::now());
+    }
+    fn closed_at(&self, event: &SocketClose, now: Instant) {
         if event.tcp || event.source.port() == 0 {
             return;
         }
         let mut g = self.0.lock().unwrap();
-        if g.ports.len() >= 8192 {
-            g.ports.clear();
-            g.epoch = g.epoch.wrapping_add(1);
+        if g.ports.len() >= MAX_CLOSED_PORTS {
+            // Prefer time-based eviction over an epoch bump, which would tear
+            // down every live UDP association on the host.
+            g.ports
+                .retain(|_, c| now.saturating_duration_since(c.recorded_at) < CLOSE_RETENTION);
+            if g.ports.len() >= MAX_CLOSED_PORTS {
+                g.ports.retain(|_, c| {
+                    now.saturating_duration_since(c.recorded_at) < CLOSE_PRESSURE_RETENTION
+                });
+            }
+            if g.ports.len() >= MAX_CLOSED_PORTS {
+                g.ports.clear();
+                g.epoch = g.epoch.wrapping_add(1);
+            }
         }
         // Never ignore a delayed CLOSE. An old live relay must still be invalidated.
         let closed = g
             .ports
             .entry((event.pid, event.source.ip(), event.source.port(), false))
-            .or_default();
+            .or_insert(Closed {
+                generation: 0,
+                stamp: 0,
+                recorded_at: now,
+            });
         closed.generation = closed.generation.wrapping_add(1);
         closed.stamp = closed.stamp.max(event.stamp);
+        closed.recorded_at = now;
     }
 }
 
@@ -216,5 +253,61 @@ mod tests {
                 "out-of-order CLOSE cannot lower the boundary"
             );
         }
+    }
+
+    #[test]
+    fn dual_stack_ipv6_close_invalidates_ipv4_udp_and_aged_pruning_avoids_epoch_reset() {
+        let g = SocketGenerations::default();
+        let flow = FlowKey {
+            source: "192.0.2.1:3097".parse().unwrap(),
+            destination: "203.0.113.7:3478".parse().unwrap(),
+        };
+        let t0 = Instant::now();
+        let first = g.stamp(10, flow, false);
+        g.closed_at(
+            &SocketClose {
+                pid: 10,
+                source: "[::]:3097".parse().unwrap(),
+                destination: "0.0.0.0:0".parse().unwrap(),
+                tcp: false,
+                stamp: 150,
+            },
+            t0,
+        );
+        assert!(!g.valid(10, flow, 100, first));
+        assert!(g.valid(10, flow, 200, first));
+
+        // Fill table with unrelated old closes, then add one after CLOSE_RETENTION:
+        // pruning must reclaim old entries without bumping epoch and killing live sessions.
+        let live_flow = FlowKey {
+            source: "192.0.2.1:40000".parse().unwrap(),
+            destination: "203.0.113.7:443".parse().unwrap(),
+        };
+        let live_stamp = g.stamp(42, live_flow, false);
+        for i in 0..MAX_CLOSED_PORTS - 1 {
+            let port = 10000 + (i % 50000) as u16;
+            let pid = 1000 + (i / 50000) as u32;
+            g.closed_at(
+                &SocketClose {
+                    pid,
+                    source: format!("0.0.0.0:{port}").parse().unwrap(),
+                    destination: "0.0.0.0:0".parse().unwrap(),
+                    tcp: false,
+                    stamp: 500 + i as i64,
+                },
+                t0,
+            );
+        }
+        g.closed_at(
+            &SocketClose {
+                pid: 9999,
+                source: "0.0.0.0:55555".parse().unwrap(),
+                destination: "0.0.0.0:0".parse().unwrap(),
+                tcp: false,
+                stamp: 99999,
+            },
+            t0 + CLOSE_RETENTION + Duration::from_secs(1),
+        );
+        assert!(g.valid(42, live_flow, 100, live_stamp));
     }
 }

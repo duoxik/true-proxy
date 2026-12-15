@@ -26,14 +26,26 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
     System::{
+        LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
         SystemInformation::GetLocalTime,
-        Threading::{CreateMutexW, OpenProcess, WaitForSingleObject},
+        Threading::{
+            CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+        },
     },
     UI::{
         Shell::{IsUserAnAdmin, ShellExecuteW},
         WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL},
     },
 };
+
+/// Restrict implicit DLL search paths to System32 to block DLL hijacking from
+/// user-writable directories (such as Downloads or %LOCALAPPDATA%\TrueProxy\updates).
+pub fn harden_dll_search_order() {
+    // SAFETY: Process-wide loader setting; LOAD_LIBRARY_SEARCH_SYSTEM32 is supported on Windows 8+.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -116,7 +128,10 @@ pub fn relaunch_elevated() -> Result<()> {
     let exe = std::env::current_exe()?;
     // Normal launches elevate before creating UI or reading the profile. Safe
     // diagnostic/preview modes bypass this path. Never force-enable a saved pause.
-    let mut arguments = format!("--wait-parent {}", std::process::id());
+    let mut arguments = match update::current_created() {
+        Ok(created) => format!("--wait-parent {}:{created}", std::process::id()),
+        Err(_) => format!("--wait-parent {}", std::process::id()),
+    };
     for flag in ["--paused", "--enable", "--tray", "--local-test"] {
         if std::env::args().any(|argument| argument == flag) {
             arguments.push(' ');
@@ -140,9 +155,25 @@ pub fn relaunch_elevated() -> Result<()> {
     Ok(())
 }
 
-pub fn wait_for_parent(pid: u32) -> Result<()> {
-    let handle = unsafe { OpenProcess(0x00100000, 0, pid) };
+pub fn wait_for_parent(spec: &str) -> Result<()> {
+    let (pid, expected_created) = match spec.split_once(':') {
+        Some((p, c)) => (p.parse::<u32>().ok(), c.parse::<u64>().ok()),
+        None => (spec.parse::<u32>().ok(), None),
+    };
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+    if pid == 0 || pid == std::process::id() {
+        return Ok(());
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000, 0, pid) };
     if !handle.is_null() {
+        if let Some(expected) = expected_created
+            && update::process_created(handle).is_ok_and(|actual| actual != expected)
+        {
+            unsafe { CloseHandle(handle) };
+            return Ok(());
+        }
         let result = unsafe { WaitForSingleObject(handle, 15000) };
         unsafe { CloseHandle(handle) };
         ensure!(result == 0, "The previous instance is still shutting down");
@@ -239,9 +270,21 @@ pub fn unprotect(secret: &str) -> Result<String> {
         } != 0,
         "The password is unavailable to this Windows account"
     );
-    let plain = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
-    let result = String::from_utf8(plain.to_vec()).context("Invalid password encoding");
-    plain.fill(0);
-    unsafe { LocalFree(output.pbData as _) };
+    let result = if output.cbData == 0 {
+        Ok(String::new())
+    } else {
+        ensure!(!output.pbData.is_null(), "Invalid password buffer");
+        let plain =
+            unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
+        let result = String::from_utf8(plain.to_vec()).context("Invalid password encoding");
+        for byte in plain {
+            // SAFETY: byte points to writable LocalAlloc storage owned until LocalFree below.
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+        result
+    };
+    if !output.pbData.is_null() {
+        unsafe { LocalFree(output.pbData as _) };
+    }
     result
 }

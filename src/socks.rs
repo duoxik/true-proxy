@@ -82,50 +82,29 @@ async fn send_command(proxy: &Proxy, request: &[u8]) -> Result<(TcpStream, u8)> 
     Ok((stream, head[3]))
 }
 
-async fn command(proxy: &Proxy, cmd: u8, target: SocketAddr) -> Result<(TcpStream, SocketAddr)> {
-    let mut request = vec![5, cmd, 0];
-    encode_address(target, &mut request);
-    let (mut stream, address_type) = send_command(proxy, &request).await?;
-    let ip = match address_type {
-        1 => {
-            let mut b = [0; 4];
-            stream.read_exact(&mut b).await?;
-            IpAddr::V4(Ipv4Addr::from(b))
-        }
-        4 => {
-            let mut b = [0; 16];
-            stream.read_exact(&mut b).await?;
-            IpAddr::V6(Ipv6Addr::from(b))
-        }
-        3 => {
-            let size = stream.read_u8().await? as usize;
-            ensure!(size > 0, "Empty SOCKS5 address");
-            let mut b = vec![0; size];
-            stream.read_exact(&mut b).await?;
-            let hostname = String::from_utf8(b).context("Invalid relay address")?;
-            let port = stream.read_u16().await?;
-            let address = tokio::net::lookup_host((hostname, port))
-                .await?
-                .next()
-                .context("Relay address not found")?;
-            return Ok((stream, address));
-        }
+async fn skip_bound_address(stream: &mut TcpStream, address_type: u8) -> Result<()> {
+    let length = match address_type {
+        1 => 4,
+        4 => 16,
+        3 => usize::from(stream.read_u8().await?),
         _ => bail!("Unknown SOCKS5 address type"),
     };
-    let port = stream.read_u16().await?;
-    let ip = if ip.is_unspecified() {
-        stream.peer_addr()?.ip()
-    } else {
-        ip
-    };
-    Ok((stream, SocketAddr::new(ip, port)))
+    ensure!(length > 0, "Empty SOCKS5 bound address");
+    let mut bound = [0; 257];
+    stream.read_exact(&mut bound[..length + 2]).await?;
+    Ok(())
 }
 
 pub async fn connect(proxy: &Proxy, target: SocketAddr) -> Result<TcpStream> {
-    timeout(TIMEOUT, command(proxy, 1, target))
-        .await
-        .context("SOCKS5 CONNECT timed out")?
-        .map(|(stream, _)| stream)
+    timeout(TIMEOUT, async {
+        let mut request = vec![5, 1, 0];
+        encode_address(target, &mut request);
+        let (mut stream, address_type) = send_command(proxy, &request).await?;
+        skip_bound_address(&mut stream, address_type).await?;
+        Ok(stream)
+    })
+    .await
+    .context("SOCKS5 CONNECT timed out")?
 }
 
 /// CONNECT by name for GeoIP checks. The SOCKS server resolves the
@@ -142,15 +121,7 @@ pub(crate) async fn connect_hostname(proxy: &Proxy, host: &str, port: u16) -> Re
         request.extend_from_slice(host.as_bytes());
         request.extend_from_slice(&port.to_be_bytes());
         let (mut stream, address_type) = send_command(proxy, &request).await?;
-        let length = match address_type {
-            1 => 4,
-            4 => 16,
-            3 => usize::from(stream.read_u8().await?),
-            _ => bail!("Unknown SOCKS5 address type"),
-        };
-        ensure!(length > 0, "Empty SOCKS5 bound address");
-        let mut bound = [0; 257];
-        stream.read_exact(&mut bound[..length + 2]).await?;
+        skip_bound_address(&mut stream, address_type).await?;
         Ok(stream)
     })
     .await
@@ -194,13 +165,16 @@ pub async fn associate(proxy: &Proxy) -> Result<UdpAssociation> {
             }
             3 => {
                 let len = control.read_u8().await?;
+                ensure!(len > 0, "Empty SOCKS5 UDP relay address");
                 let mut b = vec![0; len as usize];
                 control.read_exact(&mut b).await?;
                 let host = String::from_utf8(b)?;
                 let port = control.read_u16().await?;
+                ensure!(port != 0, "The server returned a zero UDP relay port");
+                let want_v4 = socket.local_addr()?.is_ipv4();
                 let relay = tokio::net::lookup_host((host, port))
                     .await?
-                    .next()
+                    .find(|addr| addr.is_ipv4() == want_v4)
                     .context("UDP relay not found")?;
                 socket.connect(relay).await?;
                 return Ok(UdpAssociation { control, socket });

@@ -1,6 +1,6 @@
 [package]
 name = "true-proxy"
-version = "0.12.15"
+version = "0.12.16"
 edition = "2024"
 rust-version = "1.92"
 description = "Lightweight per-application SOCKS5 router for Windows"
@@ -54,4 +54,4 @@ panic = "abort"
 
 [profile.test.package.true-proxy]
 # The updater test uses the stripped application as its parent fixture.
-opt-level = 1
+opt-level = "s"

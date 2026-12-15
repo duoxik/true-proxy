@@ -19,7 +19,8 @@ const PROVIDERS: [(&str, &str); 2] = [
     ("ipinfo.io", "/json"),
     ("ipwho.is", "/?fields=success,country_code,city"),
 ];
-const TIME_LIMIT: Duration = Duration::from_secs(5);
+// Each provider gets its own bounded budget so a hanging primary never starves the fallback.
+const PROVIDER_TIME_LIMIT: Duration = Duration::from_secs(4);
 const HEADER_LIMIT: u64 = 16 * 1024;
 const BODY_LIMIT: usize = 8 * 1024;
 const TLS_READ_LIMIT: usize = 256 * 1024;
@@ -89,26 +90,25 @@ pub async fn proxy_location(proxy: &Proxy) -> Option<String> {
     if let Some(cached) = cache.lock().unwrap().begin(key, at) {
         return cached;
     }
-    let deadline = at + TIME_LIMIT;
-    let location = tokio::time::timeout(TIME_LIMIT, async {
-        for (host, path) in PROVIDERS {
-            let Ok(stream) = socks::connect_hostname(proxy, host, 443).await else {
-                continue;
-            };
-            let Ok(stream) = stream.into_std() else {
-                continue;
-            };
-            if let Ok(Ok(location)) =
-                tokio::task::spawn_blocking(move || lookup(stream, deadline, host, path)).await
-            {
-                return Some(location);
-            }
+    let mut location = None;
+    for (host, path) in PROVIDERS {
+        let deadline = Instant::now() + PROVIDER_TIME_LIMIT;
+        let attempt = tokio::time::timeout(PROVIDER_TIME_LIMIT, async {
+            let stream = socks::connect_hostname(proxy, host, 443).await.ok()?;
+            let stream = stream.into_std().ok()?;
+            tokio::task::spawn_blocking(move || lookup(stream, deadline, host, path))
+                .await
+                .ok()?
+                .ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if attempt.is_some() {
+            location = attempt;
+            break;
         }
-        None
-    })
-    .await
-    .ok()
-    .flatten();
+    }
     cache.lock().unwrap().finish(key, at, location)
 }
 

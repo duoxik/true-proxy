@@ -281,6 +281,7 @@ pub fn wire(ui: &MainWindow, preferences_path: Option<PathBuf>) {
         sidebar_backdrop_allowed()
     };
     let weak = ui.as_weak();
+    let mut was_minimized = false;
     #[cfg(windows)]
     let mut modifiers = ModifiersState::empty();
     #[cfg(windows)]
@@ -390,11 +391,16 @@ pub fn wire(ui: &MainWindow, preferences_path: Option<PathBuf>) {
                     .with_winit_window(|window| ui.set_caption_maximized(window.is_maximized()));
             }
             if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0) {
+                was_minimized = true;
                 ui.invoke_suspend_connection_observation();
             } else {
                 refresh(&ui);
                 ui.global::<NoticeBackdrop>().invoke_invalidate();
-                ui.invoke_sync_connection_observation();
+                let is_resize = matches!(event, WindowEvent::Resized(_));
+                if !is_resize || was_minimized {
+                    was_minimized = false;
+                    ui.invoke_sync_connection_observation();
+                }
             }
         }
         EventResult::Propagate

@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -54,6 +54,20 @@ enum Command {
     RefreshGeo,
     LoadGeoTags,
     Record(bool),
+    Quit,
+}
+
+type WorkerSlot = Rc<RefCell<Option<(mpsc::SyncSender<Command>, thread::JoinHandle<()>)>>>;
+
+pub(super) struct XrayHandle(WorkerSlot);
+
+impl XrayHandle {
+    pub(super) fn shutdown(self) {
+        if let Some((sender, handle)) = self.0.borrow_mut().take() {
+            let _ = sender.send(Command::Quit);
+            let _ = handle.join();
+        }
+    }
 }
 
 enum RuntimeAction {
@@ -213,6 +227,8 @@ struct Controller {
     pending_revision: i32,
     status: String,
     geo_status: String,
+    initial_module_error: String,
+    initial_hpwnr_error: String,
     geo_catalog: SharedGeoCatalog,
     last_geo_attempt: u64,
 }
@@ -227,8 +243,20 @@ impl Controller {
         let settings_path = directory.join("settings.json");
         let settings = Settings::load(&settings_path)?;
         activity.set_recording(settings.log_recording);
-        let installed = assets::installed(&directory)?;
-        let hpwnr_installed = assets::hpwnr_installation(&directory).ok().flatten();
+        let (installed, initial_module_error) = match assets::installed(&directory) {
+            Ok(installed) => (installed, String::new()),
+            Err(error) => (
+                None,
+                format!("Xray installation could not be verified: {error:#}. Reinstall Xray-core."),
+            ),
+        };
+        let (hpwnr_installed, initial_hpwnr_error) = match assets::hpwnr_installation(&directory) {
+            Ok(installed) => (installed, String::new()),
+            Err(error) => (
+                None,
+                format!("hpwnr installation could not be verified: {error:#}. Reinstall hpwnr."),
+            ),
+        };
         let checks = modules::load_checks(&directory);
         let module_sizes = [
             modules::size(installed.as_ref(), false),
@@ -264,6 +292,8 @@ impl Controller {
             pending_revision: 0,
             status,
             geo_status: String::new(),
+            initial_module_error,
+            initial_hpwnr_error,
             geo_catalog,
             last_geo_attempt: 0,
         })
@@ -431,6 +461,7 @@ impl Controller {
                 })?;
                 self.activity.set_recording(record);
             }
+            Command::Quit => {}
         }
         Ok(())
     }
@@ -876,6 +907,9 @@ impl View {
         xray.set_module_size(core_size.into());
         xray.set_hpwnr_size(hpwnr_size.into());
         xray.set_hpwnr_installed(self.hpwnr_installed);
+        if self.hpwnr_installed {
+            xray.set_hpwnr_required(false);
+        }
         xray.set_hpwnr_version(self.hpwnr_version.into());
         xray.set_hpwnr_latest_version(self.hpwnr_latest.into());
         xray.set_hpwnr_update_status(self.hpwnr_update_status.into());
@@ -1089,9 +1123,9 @@ fn spawn_worker(
     weak: slint::Weak<MainWindow>,
     started: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     on_restored: Option<impl FnOnce(&MainWindow) + Send + 'static>,
-) -> std::io::Result<mpsc::SyncSender<Command>> {
-    let (sender, receiver) = mpsc::sync_channel::<Command>(4);
-    thread::Builder::new()
+) -> std::io::Result<(mpsc::SyncSender<Command>, thread::JoinHandle<()>)> {
+    let (sender, receiver) = mpsc::sync_channel::<Command>(8);
+    let handle = thread::Builder::new()
         .name("xray-module".into())
         .spawn(move || {
             controller.progress = Some(modules::progress_reporter(weak.clone()));
@@ -1142,6 +1176,11 @@ fn spawn_worker(
                     port_edit,
                     runtime_action,
                 ) = match receiver.recv_timeout(interval) {
+                    Ok(Command::Quit) => {
+                        // Explicitly stop xray.exe and wait for exit without modifying settings.enabled.
+                        drop(controller.runtime.take());
+                        break;
+                    }
                     Ok(command) => {
                         let port_edit = match &command {
                             Command::SavePort(edit, revision) => {
@@ -1156,7 +1195,8 @@ fn spawn_worker(
                             _ => None,
                         };
                         let manages_core = command.manages_core();
-                        let hpwnr = command.manages_hpwnr();
+                        let install_and_import = matches!(command, Command::InstallHpwnr(Some(_)));
+                        let mut hpwnr = command.manages_hpwnr();
                         let check_all = matches!(command, Command::CheckAllModules);
                         let revision = match &command {
                             Command::SaveDraft(revision, _) => Some(*revision),
@@ -1166,6 +1206,11 @@ fn spawn_worker(
                             .perform(command)
                             .err()
                             .map_or_else(String::new, |error| error.to_string());
+                        // If InstallHpwnr(Some(input)) succeeded in installing hpwnr and then
+                        // failed during Import, route the import error to XrayView, not HpwnrModuleCard.
+                        if install_and_import && controller.hpwnr_installed.is_some() {
+                            hpwnr = false;
+                        }
                         if catalog_only {
                             let weak = weak.clone();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -1204,7 +1249,10 @@ fn spawn_worker(
                         None,
                         None,
                     ),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        drop(controller.runtime.take());
+                        break;
+                    }
                 };
                 if let Some(error) = result {
                     let replacement = controller.replacement.take();
@@ -1261,7 +1309,7 @@ fn spawn_worker(
                 }
             }
         })?;
-    Ok(sender)
+    Ok((sender, handle))
 }
 
 pub(super) fn wire(
@@ -1270,7 +1318,7 @@ pub(super) fn wire(
     bypass: Arc<Bypass>,
     paused: bool,
     on_restored: impl FnOnce(&MainWindow) + Send + 'static,
-) -> Result<bool> {
+) -> Result<(bool, XrayHandle)> {
     let activity = Arc::new(Activity::new(bypass.clone()));
     let geo_catalog = SharedGeoCatalog::default();
     let controller = Controller::load(directory, bypass, activity.clone(), geo_catalog.clone())?;
@@ -1280,6 +1328,12 @@ pub(super) fn wire(
     let started = Arc::new(std::sync::Mutex::new(None));
     View::new(&controller).apply(ui, true);
     let xray = ui.global::<XrayModule>();
+    if !controller.initial_module_error.is_empty() {
+        xray.set_module_error(controller.initial_module_error.as_str().into());
+    }
+    if !controller.initial_hpwnr_error.is_empty() {
+        xray.set_hpwnr_error(controller.initial_hpwnr_error.as_str().into());
+    }
     let settings = &controller.settings;
     xray.set_dns(if settings.dns.is_empty() {
         "Default".into()
@@ -1292,32 +1346,34 @@ pub(super) fn wire(
     xray.set_geo_ip_selected(geo_draft(&controller.settings.direct_ips, "geoip:"));
     xray.set_geo_site_selected(geo_draft(&controller.settings.direct_domains, "geosite:"));
     let initial = RefCell::new(Some((controller, restoring.then_some(on_restored))));
-    let sender = OnceCell::new();
+    let worker_slot: WorkerSlot = Rc::new(RefCell::new(None));
+    let slot_for_start = worker_slot.clone();
     let weak = ui.as_weak();
     let worker_started = started.clone();
-    let start_worker = move || {
+    let start_worker = move || -> Option<mpsc::SyncSender<Command>> {
+        if let Some((sender, _)) = slot_for_start.borrow().as_ref() {
+            return Some(sender.clone());
+        }
         let (controller, on_restored) = initial.borrow_mut().take()?;
-        spawn_worker(
+        let (sender, handle) = spawn_worker(
             controller,
             weak.clone(),
             worker_started.clone(),
             on_restored,
         )
-        .ok()
+        .ok()?;
+        *slot_for_start.borrow_mut() = Some((sender.clone(), handle));
+        Some(sender)
     };
     if installed {
-        let worker = start_worker().context("Could not start the Xray worker")?;
-        let _ = sender.set(Some(worker));
+        start_worker().context("Could not start the Xray worker")?;
         if restoring {
             xray.set_busy(true);
             xray.set_status("Starting Xray…".into());
         }
     }
     let queue = Rc::new(move |command: Command| {
-        sender
-            .get_or_init(&start_worker)
-            .as_ref()
-            .is_some_and(|sender| sender.try_send(command).is_ok())
+        start_worker().is_some_and(|sender| sender.try_send(command).is_ok())
     });
     let save_queue = queue.clone();
     wire_autosave(ui, move |command| save_queue(command));
@@ -1337,6 +1393,7 @@ pub(super) fn wire(
             let manages_core = command.manages_core();
             let restarting = matches!(command, Command::Restart { .. });
             let checking_hpwnr = matches!(command, Command::CheckHpwnrUpdates);
+            let clear_hpwnr = matches!(command, Command::Import(_));
             let hpwnr = command.manages_hpwnr();
             let check_all = matches!(command, Command::CheckAllModules);
             let (operation, progress) = modules::operation(&command);
@@ -1350,6 +1407,9 @@ pub(super) fn wire(
                     xray.set_hpwnr_error("".into());
                 } else {
                     set_error(&xray, manages_core, hpwnr, String::new());
+                    if clear_hpwnr {
+                        xray.set_hpwnr_error("".into());
+                    }
                 }
                 if manages_core || (check_all && xray.get_installed()) {
                     modules::show_operation(&xray, false, operation, progress);
@@ -1473,7 +1533,7 @@ pub(super) fn wire(
             render_activity(&ui, &activity, *started.lock().unwrap());
         }
     });
-    Ok(restoring)
+    Ok((restoring, XrayHandle(worker_slot)))
 }
 
 fn geo_draft(tags: &[String], prefix: &str) -> ModelRc<SharedString> {
@@ -1838,6 +1898,17 @@ mod tests {
                 "vless://00000000-0000-4000-8000-000000000001@{host}:443?security=tls&type=tcp#{name}"
             )).unwrap();
         }
+        // Pick an ephemeral port free on both TCP and UDP so this unit test does not
+        // collide with a live Xray on 2081 or Windows Hyper-V reserved UDP ranges.
+        let free_port = (0..64)
+            .find_map(|_| {
+                let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+                let port = tcp.local_addr().ok()?.port();
+                let _udp = std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+                Some(port)
+            })
+            .expect("Could not allocate a free TCP+UDP port");
+        controller.settings.ports[0].number = free_port;
         let second = controller.settings.profiles[1].id.clone();
         let first_port = controller.settings.default_port().clone();
         controller.perform(Command::AddPort).unwrap();

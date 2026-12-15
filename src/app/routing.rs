@@ -89,9 +89,38 @@ fn edit_row(ui: &MainWindow, kind: i32, index: i32, value: SharedString) {
         put(ui, kind, values);
     }
 }
+pub fn clear_process_selection(ui: &MainWindow) {
+    let mut rows = ui.get_all_processes().iter().collect::<Vec<_>>();
+    let mut changed = false;
+    for row in &mut rows {
+        if row.selected {
+            row.selected = false;
+            changed = true;
+        }
+    }
+    if changed {
+        ui.set_all_processes(model(rows));
+    }
+    filter_processes(ui);
+}
 pub fn filter_processes(ui: &MainWindow) {
     let query = ui.get_process_query().to_lowercase();
-    let rows = ui.get_all_processes().iter().collect::<Vec<_>>();
+    let by_path = ui.get_process_by_path();
+    let mut rows = ui.get_all_processes().iter().collect::<Vec<_>>();
+    // Uncheck pathless processes when "Use the full executable path" is toggled on
+    // so they cannot stay trapped in a disabled+checked state.
+    if by_path {
+        let mut cleared = false;
+        for row in &mut rows {
+            if row.selected && row.path.is_empty() {
+                row.selected = false;
+                cleared = true;
+            }
+        }
+        if cleared {
+            ui.set_all_processes(model(rows.clone()));
+        }
+    }
     ui.set_process_selected_count(rows.iter().filter(|row| row.selected).count() as i32);
     ui.set_process_choices(model(
         rows.into_iter()
@@ -147,11 +176,20 @@ pub fn wire(ui: &MainWindow, sender: SyncSender<Command>) {
             match kind {
                 0 => ui.invoke_new_condition(0),
                 1 => ui.invoke_open_processes(),
-                2 => match true_proxy::platform::choose_executable() {
-                    Ok(Some(path)) => ui.invoke_add_condition(1, path.into()),
-                    Ok(None) => {}
-                    Err(error) => report(&ui, Err(error)),
-                },
+                2 => {
+                    // Defer modal file picker to the next event loop turn so the popup
+                    // closes cleanly before GetOpenFileNameW blocks the UI thread.
+                    let weak = ui.as_weak();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            match true_proxy::platform::choose_executable() {
+                                Ok(Some(path)) => ui.invoke_add_condition(1, path.into()),
+                                Ok(None) => {}
+                                Err(error) => report(&ui, Err(error)),
+                            }
+                        }
+                    });
+                }
                 _ => {}
             }
         }
@@ -244,8 +282,8 @@ pub fn wire(ui: &MainWindow, sender: SyncSender<Command>) {
         if let Some(ui) = weak.upgrade() {
             ui.set_notice("".into());
             ui.set_process_query("".into());
+            clear_process_selection(&ui);
             ui.set_process_picker(true);
-            filter_processes(&ui);
             ui.invoke_refresh_processes();
         }
     });
@@ -282,6 +320,7 @@ pub fn wire(ui: &MainWindow, sender: SyncSender<Command>) {
                     if kind == 1 {
                         ui.set_form_show_paths(true);
                     }
+                    clear_process_selection(&ui);
                     ui.set_process_picker(false);
                     ui.set_notice("".into());
                     Ok(())
