@@ -1806,30 +1806,32 @@ mod tests {
                 .unwrap()
                 .mock_single_click(PointerEventButton::Left)
         };
-        let encrypted = "v2raytun://crypt/abcd";
-        xray.set_profile_input(encrypted.into());
-        click("Import");
-        assert!(xray.get_hpwnr_required());
-        assert!(commands.borrow().is_empty());
-        click("Cancel");
-        xray.invoke_confirm_hpwnr();
-        assert!(!xray.get_hpwnr_required());
-        assert!(commands.borrow().is_empty());
-        xray.invoke_import_profile(encrypted.into());
-        click("Install and Import");
-        assert!(
-            matches!(commands.borrow_mut().pop(), Some(Command::InstallHpwnr(Some(input))) if input == encrypted)
-        );
-        xray.set_hpwnr_installed(true);
-        xray.invoke_import_profile(encrypted.into());
-        assert!(
-            matches!(commands.borrow_mut().pop(), Some(Command::Import(input)) if input == encrypted)
-        );
-        xray.set_hpwnr_installed(false);
-        xray.invoke_import_profile(encrypted.into());
-        xray.set_profile_input("vless://changed".into());
-        xray.invoke_confirm_hpwnr();
-        assert!(commands.borrow().is_empty());
+        for encrypted in ["v2raytun://crypt/abcd", "happ://crypt3/abcd"] {
+            xray.set_hpwnr_installed(false);
+            xray.set_profile_input(encrypted.into());
+            click("Import");
+            assert!(xray.get_hpwnr_required(), "{encrypted}");
+            assert!(commands.borrow().is_empty());
+            click("Cancel");
+            xray.invoke_confirm_hpwnr();
+            assert!(!xray.get_hpwnr_required());
+            assert!(commands.borrow().is_empty());
+            xray.invoke_import_profile(encrypted.into());
+            click("Install and Import");
+            assert!(
+                matches!(commands.borrow_mut().pop(), Some(Command::InstallHpwnr(Some(input))) if input == encrypted)
+            );
+            xray.set_hpwnr_installed(true);
+            xray.invoke_import_profile(encrypted.into());
+            assert!(
+                matches!(commands.borrow_mut().pop(), Some(Command::Import(input)) if input == encrypted)
+            );
+            xray.set_hpwnr_installed(false);
+            xray.invoke_import_profile(encrypted.into());
+            xray.set_profile_input("vless://changed".into());
+            xray.invoke_confirm_hpwnr();
+            assert!(commands.borrow().is_empty());
+        }
     }
 
     #[test]

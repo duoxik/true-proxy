@@ -16,7 +16,7 @@ mod updating;
 mod xray;
 #[cfg(not(windows))]
 use crate::Tray;
-use crate::{ConnectionMonitor, MainWindow, XrayModule};
+use crate::{ConnectionMonitor, MainWindow, ReleaseNoteItem, XrayModule};
 use anyhow::{Context, Result, ensure};
 use slint::{ComponentHandle, Model, ModelRc, VecModel, winit_030::WinitWindowAccessor};
 use std::{
@@ -1338,10 +1338,20 @@ pub fn run() -> Result<()> {
             Some("appearance" | "proxy-notices" | "notification-center")
         ) {
             ui.set_update_available(true);
-            ui.set_update_version("0.12.14".into());
+            ui.set_update_version("0.12.17".into());
             ui.set_update_release_notes(
                 "Sample release notes\n\n• Review changes before installing an update.\n• Reopen a hidden update from the notification bell.".into(),
             );
+            ui.set_update_release_entries(ModelRc::new(VecModel::from(vec![
+                ReleaseNoteItem {
+                    version: "0.12.17".into(),
+                    notes: "• Review changes across all missed versions before installing an update.\n• Import encrypted Happ links with hpwnr.".into(),
+                },
+                ReleaseNoteItem {
+                    version: "0.12.16".into(),
+                    notes: "• Reopen a hidden update from the notification bell.\n• Hardened updater and process attribution.".into(),
+                },
+            ])));
             ui.set_update_text("Install the new version and reopen True Proxy.".into());
             if preview_name != Some("appearance") {
                 ui.set_active(true);

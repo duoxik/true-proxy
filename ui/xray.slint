@@ -166,7 +166,7 @@ export component XrayModuleCard inherits ModuleCard {
 
 export component HpwnrModuleCard inherits ModuleCard {
     title: "hpwnr"; icon: "lock";
-    description: "Imports encrypted v2RayTun links. Decryption runs locally. The module is downloaded separately.";
+    description: "Imports encrypted Happ and v2RayTun links. Decryption runs locally. The module is downloaded separately.";
     installed: XrayModule.hpwnr-installed; version: XrayModule.hpwnr-version; latest: XrayModule.hpwnr-latest-version;
     file-size: XrayModule.hpwnr-size; check-status: XrayModule.hpwnr-check-status;
     highlight-status: XrayModule.hpwnr-check-highlight; operation: XrayModule.hpwnr-operation;
@@ -472,7 +472,7 @@ component XrayProfiles inherits VerticalLayout {
             spacing: 8px;
             Rectangle { width: 40px; IconTile { name: "link"; width: 40px; height: 40px; y: (parent.height - self.height) / 2; } }
             Text { text: "Import profile"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
-            Field { value <=> XrayModule.profile-input; placeholder: "VLESS, HTTPS, or v2RayTun link"; secret: true; field-height: 40px; }
+            Field { value <=> XrayModule.profile-input; placeholder: "VLESS, HTTPS, Happ, or v2RayTun link"; secret: true; field-height: 40px; }
             ActionButton {
                 label: "Import";
                 icon: "plus";

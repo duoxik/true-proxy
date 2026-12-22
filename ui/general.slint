@@ -193,9 +193,15 @@ component Divider inherits Rectangle {
     background: Theme.divider;
 }
 
+export struct ReleaseNoteItem {
+    version: string,
+    notes: string,
+}
+
 export component ReleaseNotesDialog inherits Rectangle {
     in property <string> version;
     in property <string> notes;
+    in property <[ReleaseNoteItem]> entries;
     callback close;
     background: Theme.overlay;
     accessible-role: groupbox;
@@ -216,17 +222,29 @@ export component ReleaseNotesDialog inherits Rectangle {
                 scroll.content-y = min(0px, scroll.content-y + (event.text == Key.PageUp ? scroll.visible-height : 28px));
                 return accept;
             }
+            if event.text == Key.Home {
+                scroll.content-y = 0px;
+                return accept;
+            }
+            if event.text == Key.End {
+                scroll.content-y = min(0px, scroll.visible-height - scroll.content-height);
+                return accept;
+            }
             return reject;
         }
         SurfaceCard {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: min(600px, parent.width - 48px);
-            height: min(parent.height - 48px, min(520px, max(156px, 72px + notes-content.preferred-height)));
+            width: min(620px, parent.width - 48px);
+            height: min(parent.height - 48px, min(560px, max(156px, 72px + notes-content.preferred-height)));
             clip: true;
             VerticalLayout {
                 padding: 1px;
                 header := DialogHeader {
-                    title: "What's new"; subtitle: "True Proxy " + root.version; numeric-subtitle: true;
+                    title: "What's new";
+                    subtitle: root.entries.length > 1
+                        ? "True Proxy " + root.version + " · " + root.entries.length + " releases"
+                        : "True Proxy " + root.version;
+                    numeric-subtitle: true;
                     icon: "file"; close-label: "Close release notes"; close => { root.close(); }
                 }
                 scroll := ScrollView {
@@ -236,7 +254,40 @@ export component ReleaseNotesDialog inherits Rectangle {
                     content-height: max(self.visible-height, notes-content.preferred-height);
                     notes-content := VerticalLayout {
                         padding: Theme.panel-padding; alignment: start;
-                        Text {
+                        spacing: root.entries.length > 1 ? 16px : 0px;
+                        if root.entries.length > 1: VerticalLayout {
+                            spacing: 16px; alignment: start;
+                            for entry[index] in root.entries: VerticalLayout {
+                                spacing: 10px; alignment: start;
+                                if index > 0: Divider {}
+                                HorizontalLayout {
+                                    spacing: 8px; alignment: start; cross-axis-alignment: center;
+                                    NumericText {
+                                        text: "v" + entry.version;
+                                        accessible-label: self.text;
+                                        color: Theme.text; font-size: 15px; font-weight: 600;
+                                    }
+                                    if index == 0: Badge {
+                                        label: "Latest";
+                                        fill: Theme.accent-soft; ink: Theme.accent-text; outline: Theme.accent-border;
+                                        height: 22px; font-size: 11px;
+                                    }
+                                }
+                                Text {
+                                    text: entry.notes == "" ? "No release notes were provided for this version." : entry.notes;
+                                    accessible-label: self.text;
+                                    color: entry.notes == "" ? Theme.muted : Theme.text;
+                                    font-size: 13.5px; wrap: word-wrap; min-width: 0px;
+                                }
+                            }
+                        }
+                        if root.entries.length == 1: Text {
+                            text: root.entries[0].notes == "" ? "No release notes were provided for this version." : root.entries[0].notes;
+                            accessible-label: self.text;
+                            color: root.entries[0].notes == "" ? Theme.muted : Theme.text;
+                            font-size: 14px; wrap: word-wrap; min-width: 0px;
+                        }
+                        if root.entries.length == 0: Text {
                             text: root.notes == "" ? "No release notes were provided for this version." : root.notes;
                             accessible-label: self.text;
                             color: root.notes == "" ? Theme.muted : Theme.text;

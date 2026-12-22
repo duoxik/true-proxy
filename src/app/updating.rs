@@ -1,6 +1,6 @@
-use crate::MainWindow;
+use crate::{MainWindow, ReleaseNoteItem};
 use anyhow::{Context, Result};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     path::PathBuf,
     sync::{
@@ -143,7 +143,7 @@ pub fn wire(
                 Command::Check => {
                     post(&weak, |ui| { ui.set_update_busy(true); ui.set_update_status("Checking for updates…".into()); });
                     let result = (|| -> Result<Option<Release>> {
-                        Ok(updates::latest()?.filter(|candidate| updates::is_newer(candidate, updates::VERSION).unwrap_or(false)))
+                        Ok(updates::latest_since(updates::VERSION)?.filter(|candidate| updates::is_newer(candidate, updates::VERSION).unwrap_or(false)))
                     })();
                     deadline = Instant::now() + updates::CHECK_INTERVAL;
                     match result {
@@ -151,9 +151,19 @@ pub fn wire(
                             let already_ready = staged.as_ref().is_some_and(|staged| staged.release.version == candidate.version && staged.release.sha256 == candidate.sha256);
                             if !already_ready { staged = None; }
                             release = Some(candidate.clone());
+                            let entries = candidate.changelog.clone();
                             post(&weak, move |ui| {
                                 ui.set_update_version(candidate.version.into());
                                 ui.set_update_release_notes(candidate.notes.into());
+                                ui.set_update_release_entries(ModelRc::new(VecModel::from(
+                                    entries
+                                        .into_iter()
+                                        .map(|entry| ReleaseNoteItem {
+                                            version: entry.version.into(),
+                                            notes: entry.notes.into(),
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )));
                                 ui.set_update_available(true); ui.set_update_ready(already_ready); ui.set_update_busy(false);
                                 ui.set_update_text(if already_ready { "Ready to install. Routing will stop and resume automatically if it is enabled." } else { "Install and restart automatically. Active proxy connections will close briefly." }.into());
                                 ui.set_update_status("An update is available.".into());
@@ -166,6 +176,7 @@ pub fn wire(
                                 ui.set_update_available(false);
                                 ui.set_update_version(Default::default());
                                 ui.set_update_release_notes(Default::default());
+                                ui.set_update_release_entries(ModelRc::default());
                                 ui.set_update_ready(false);
                                 ui.set_update_busy(false);
                                 ui.set_update_status("You're on the latest published version.".into());

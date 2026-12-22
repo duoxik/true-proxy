@@ -848,38 +848,54 @@ impl Drop for Stage {
 #[cfg(test)]
 #[test]
 #[ignore = "downloads the pinned hpwnr executable from GitHub into a temporary directory"]
-fn imports_encrypted_v2raytun_with_upstream_hpwnr() -> Result<()> {
+fn imports_encrypted_links_with_upstream_hpwnr() -> Result<()> {
     use super::{hpwnr::resolve, profile::Settings, runtime::run_link_decoder};
 
     let stage = Stage::new(&std::env::temp_dir(), "true-proxy-hpwnr-test")?;
     let binary = hpwnr(&stage.path)?;
-    let encrypt = |link: &str, key: &str| -> Result<String> {
+    let encrypt_v2raytun = |link: &str, key: &str| -> Result<String> {
         let output = run_link_decoder(
             &binary,
             HPWNR_SHA256,
             &format!("hpwnr.exe {link} v2r {key}"),
         )?;
-        let encrypted = String::from_utf8(output)?;
+        let encrypted = String::from_utf8(output)?.trim().to_owned();
         ensure!(encrypted.starts_with("v2raytun://crypt/"));
+        Ok(encrypted)
+    };
+    let encrypt_happ = |link: &str, mode: &str| -> Result<String> {
+        let output = run_link_decoder(&binary, HPWNR_SHA256, &format!("hpwnr.exe {link} {mode}"))?;
+        let encrypted = String::from_utf8(output)?.trim().to_owned();
+        ensure!(encrypted.starts_with("happ://crypt"));
         Ok(encrypted)
     };
 
     let subscription = "https://example.test/list?token=a+b%2Fc";
     for key in ["crypt3", "crypt4", "key3"] {
         assert_eq!(
-            resolve(&stage.path, &encrypt(subscription, key)?)?,
+            resolve(&stage.path, &encrypt_v2raytun(subscription, key)?)?,
             subscription
+        );
+    }
+    for mode in ["crypt", "crypt2", "crypt3", "crypt4", "crypt5", "crypt5old"] {
+        assert_eq!(
+            resolve(&stage.path, &encrypt_happ(subscription, mode)?)?,
+            subscription,
+            "happ mode {mode}"
         );
     }
     let node = "vless://00000000-0000-4000-8000-000000000001@vpn.example.test:443?type=tcp&security=tls#Test";
     let mut settings = Settings::default();
-    settings.import_with_assets(&encrypt(node, "crypt3")?, &stage.path)?;
+    settings.import_with_assets(&encrypt_v2raytun(node, "crypt3")?, &stage.path)?;
     assert_eq!(settings.selected()?.name, "Test");
+    settings.import_with_assets(&encrypt_happ(node, "crypt3")?, &stage.path)?;
+    settings.import_with_assets(&encrypt_happ(node, "crypt5")?, &stage.path)?;
+    assert_eq!(settings.profiles.len(), 1);
 
     // A size-matched replacement must be rejected before it can be launched.
     let mut damaged = fs::read(&binary)?;
     damaged[0] ^= 1;
-    let encrypted = encrypt(node, "crypt3")?;
+    let encrypted = encrypt_v2raytun(node, "crypt3")?;
     fs::write(&binary, damaged)?;
     let error = settings
         .import_with_assets(&encrypted, &stage.path)

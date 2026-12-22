@@ -27,6 +27,7 @@ fn main() {
                 release: true_proxy::updates::Release {
                     version: "999.0.0".into(),
                     notes: String::new(),
+                    changelog: Vec::new(),
                     asset_id: 1,
                     size: std::fs::metadata(&payload)?.len(),
                     sha256: true_proxy::platform::windows::update::sha256(&payload)?,
@@ -87,11 +88,11 @@ fn main() {
             std::process::exit(2);
         };
         let result = (|| -> anyhow::Result<serde_json::Value> {
-            let release = true_proxy::updates::latest()?;
             let current = arguments
                 .get(3)
                 .and_then(|arg| arg.to_str())
                 .unwrap_or(true_proxy::updates::VERSION);
+            let release = true_proxy::updates::latest_since(current)?;
             let available = release
                 .as_ref()
                 .map(|release| true_proxy::updates::is_newer(release, current))
@@ -1597,5 +1598,63 @@ mod ui_tests {
         ui.set_update_busy(true);
         click(&ui, "Please wait…");
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn release_notes_dialog_displays_all_missed_versions_in_both_themes_and_sizes() {
+        use slint::{ModelRc, VecModel};
+        i_slint_backend_testing::init_no_event_loop();
+        for dark in [true, false] {
+            for (width, height) in [(1240., 780.), (960., 640.)] {
+                let ui = MainWindow::new().unwrap();
+                ui.window().set_size(slint::LogicalSize::new(width, height));
+                ui.set_dark_theme(dark);
+                ui.set_page(4);
+                ui.set_settings_section(0);
+                ui.set_update_available(true);
+                ui.set_update_version("0.12.17".into());
+                ui.set_update_release_notes("• Latest change.".into());
+                ui.set_update_release_entries(ModelRc::new(VecModel::from(vec![
+                    ReleaseNoteItem {
+                        version: "0.12.17".into(),
+                        notes: "• Latest change.".into(),
+                    },
+                    ReleaseNoteItem {
+                        version: "0.12.16".into(),
+                        notes: "".into(),
+                    },
+                    ReleaseNoteItem {
+                        version: "0.12.15".into(),
+                        notes: "• Earlier change.".into(),
+                    },
+                ])));
+                ui.show().unwrap();
+                let scroll = ElementHandle::find_by_element_id(&ui, "MainWindow::settings-scroll")
+                    .next()
+                    .unwrap();
+                scroll.scroll(0., -scroll.size().height);
+                click(&ui, "What's new");
+                assert_eq!(ui.get_dialog(), 5);
+                for expected in [
+                    "True Proxy 0.12.17 · 3 releases",
+                    "v0.12.17",
+                    "v0.12.16",
+                    "v0.12.15",
+                    "• Latest change.",
+                    "No release notes were provided for this version.",
+                    "• Earlier change.",
+                ] {
+                    assert!(
+                        ElementHandle::find_by_accessible_label(&ui, expected)
+                            .next()
+                            .is_some(),
+                        "Missing '{expected}' in What's new dialog (dark={dark}, {width}x{height})"
+                    );
+                }
+                click(&ui, "Close release notes");
+                assert_eq!(ui.get_dialog(), 0);
+                ui.hide().unwrap();
+            }
+        }
     }
 }

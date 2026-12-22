@@ -115,7 +115,7 @@ fn notice_preserves_layout_focus_and_scope() {
         content().size(),
     );
     // Showing the notice leaves the text field's focus where the user put it.
-    click(&ui, "VLESS, HTTPS, or v2RayTun link");
+    click(&ui, "VLESS, HTTPS, Happ, or v2RayTun link");
     xray.set_pending(true);
     tick(250);
     assert_eq!(scroll().absolute_position(), before.0);

@@ -214,7 +214,7 @@ impl Settings {
     fn import_source(&mut self, input: &str, root: Option<&Path>) -> Result<BTreeSet<String>> {
         let input = input.trim();
         ensure!(input.len() <= MAX_IMPORT, "Xray import exceeds 1 MiB");
-        let input = unwrap_v2raytun(input)?;
+        let input = unwrap_deeplink(input)?;
         if link_scheme(&input).eq_ignore_ascii_case("https") {
             let url = https_url(&input)?;
             let existing = self.subscriptions.iter().find(|entry| {
@@ -683,21 +683,33 @@ fn link_scheme(input: &str) -> &str {
     input.split_once("://").map_or("", |(scheme, _)| scheme)
 }
 
-fn unwrap_v2raytun(input: &str) -> Result<Cow<'_, str>> {
+fn unwrap_deeplink(input: &str) -> Result<Cow<'_, str>> {
     let Some((scheme, path)) = input.split_once("://") else {
         return Ok(Cow::Borrowed(input));
     };
-    if !scheme.eq_ignore_ascii_case("v2raytun") {
-        return Ok(Cow::Borrowed(input));
-    }
+    let (label, expected_action, encrypted_actions): (&str, &str, &[&str]) =
+        if scheme.eq_ignore_ascii_case("v2raytun") {
+            ("v2RayTun", "import", &["crypt"])
+        } else if scheme.eq_ignore_ascii_case("happ") {
+            (
+                "Happ",
+                "add",
+                &["crypt", "crypt2", "crypt3", "crypt4", "crypt5"],
+            )
+        } else {
+            return Ok(Cow::Borrowed(input));
+        };
     let (action, payload) = path.split_once('/').unwrap_or((path, ""));
     ensure!(
-        !action.eq_ignore_ascii_case("crypt"),
-        "Encrypted v2RayTun links require the original HTTPS subscription or VLESS link"
+        !encrypted_actions
+            .iter()
+            .any(|encrypted| action.eq_ignore_ascii_case(encrypted)),
+        "Encrypted {label} links require the original HTTPS subscription or VLESS link"
     );
     ensure!(
-        action.eq_ignore_ascii_case("import") && !payload.is_empty(),
-        "Expected a v2raytun://import/ link with a VLESS or HTTPS URL"
+        action.eq_ignore_ascii_case(expected_action) && !payload.is_empty(),
+        "Expected a {}://{expected_action}/ link with a VLESS or HTTPS URL",
+        scheme.to_ascii_lowercase()
     );
 
     let supported = |value: &str| {
@@ -710,11 +722,11 @@ fn unwrap_v2raytun(input: &str) -> Result<Cow<'_, str>> {
     } else {
         percent_decode_str(payload)
             .decode_utf8()
-            .context("Invalid encoding in the v2RayTun import link")?
+            .with_context(|| format!("Invalid encoding in the {label} import link"))?
     };
     ensure!(
         supported(&payload) && !payload.chars().any(char::is_control),
-        "A v2RayTun import link must contain a single VLESS or HTTPS URL"
+        "A {label} import link must contain a single VLESS or HTTPS URL"
     );
     Ok(payload)
 }
@@ -1109,45 +1121,56 @@ mod tests {
     #[test]
     fn imports_wrapped_vless_and_keeps_subscription_url_escapes() {
         let mut settings = Settings::default();
-        settings
-            .import(&format!("v2raytun://import/{NODE}"))
-            .unwrap();
-        let encoded =
+        let encoded_node =
             percent_encoding::utf8_percent_encode(NODE, percent_encoding::NON_ALPHANUMERIC);
-        settings
-            .import(&format!("V2RAYTUN://IMPORT/{encoded}"))
-            .unwrap();
+        for link in [
+            format!("v2raytun://import/{NODE}"),
+            format!("V2RAYTUN://IMPORT/{encoded_node}"),
+            format!("happ://add/{NODE}"),
+            format!("HAPP://ADD/{encoded_node}"),
+        ] {
+            settings.import(&link).unwrap();
+        }
         assert_eq!(settings.profiles.len(), 1);
         assert_eq!(settings.selected().unwrap().name, "Demo");
 
         let url = "https://example.test/list?token=a+b%2Fc&option=1";
         let encoded =
             percent_encoding::utf8_percent_encode(url, percent_encoding::NON_ALPHANUMERIC);
-        assert_eq!(
-            unwrap_v2raytun(&format!("v2raytun://import/{url}")).unwrap(),
-            url
-        );
-        assert_eq!(
-            unwrap_v2raytun(&format!("v2raytun://import/{encoded}")).unwrap(),
-            url
-        );
+        for link in [
+            format!("v2raytun://import/{url}"),
+            format!("v2raytun://import/{encoded}"),
+            format!("happ://add/{url}"),
+            format!("happ://add/{encoded}"),
+        ] {
+            assert_eq!(unwrap_deeplink(&link).unwrap(), url, "{link}");
+        }
     }
 
     #[test]
-    fn rejects_encrypted_and_unsupported_v2raytun_links() {
+    fn rejects_encrypted_and_unsupported_deeplinks() {
         let mut settings = Settings::default();
         let error = settings.import("v2raytun://crypt/example").unwrap_err();
         assert!(error.to_string().contains("Encrypted v2RayTun links"));
-        assert!(
-            settings
-                .import("v2raytun://import/http://example.test")
-                .is_err()
-        );
-        assert!(
-            settings
-                .import("v2raytun://import/https%3A%2F%2Fexample.test%0Aother")
-                .is_err()
-        );
+        for action in ["crypt", "crypt2", "crypt3", "crypt4", "crypt5"] {
+            let error = settings
+                .import(&format!("happ://{action}/example"))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("Encrypted Happ links"),
+                "{action}: {error}"
+            );
+        }
+        for invalid in [
+            "v2raytun://import/http://example.test",
+            "v2raytun://import/https%3A%2F%2Fexample.test%0Aother",
+            "happ://add/",
+            "happ://add/http://example.test",
+            "happ://add/https%3A%2F%2Fexample.test%0Aother",
+            "happ://unknown/https://example.test",
+        ] {
+            assert!(settings.import(invalid).is_err(), "{invalid}");
+        }
         assert!(settings.profiles.is_empty());
     }
 

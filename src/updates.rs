@@ -14,15 +14,28 @@ use std::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPOSITORY: &str = "duoxik/true-proxy";
 pub const API: &str = "https://api.github.com/repos/duoxik/true-proxy/releases/latest";
+pub const RELEASES_API: &str =
+    "https://api.github.com/repos/duoxik/true-proxy/releases?per_page=20";
 pub const MAX_EXE_SIZE: u64 = 64 * 1024 * 1024;
+const MAX_RELEASES_RESPONSE: usize = 1024 * 1024;
+const MAX_CHANGELOG_RELEASES: usize = 20;
 const MAX_NOTES_BYTES: usize = 32 * 1024;
+const MAX_TOTAL_NOTES_BYTES: usize = 128 * 1024;
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReleaseNotesEntry {
+    pub version: String,
+    pub notes: String,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Release {
     pub version: String,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub changelog: Vec<ReleaseNotesEntry>,
     pub asset_id: u64,
     pub size: u64,
     pub sha256: String,
@@ -60,6 +73,73 @@ pub fn parse_release(bytes: &[u8]) -> Result<Option<Release>> {
     if !version.pre.is_empty() {
         return Ok(None);
     }
+    parse_release_item(raw, version)
+}
+
+pub fn parse_releases(bytes: &[u8], installed: &str) -> Result<Option<Release>> {
+    ensure!(
+        bytes.len() <= MAX_RELEASES_RESPONSE,
+        "The GitHub response is too large"
+    );
+    let installed = Version::parse(installed).context("Invalid installed version")?;
+    let raw_list: Vec<GithubRelease> =
+        serde_json::from_slice(bytes).context("Invalid GitHub Releases response")?;
+    let mut stable = Vec::new();
+    for raw in raw_list {
+        if raw.draft || raw.prerelease {
+            continue;
+        }
+        let Ok(version) = Version::parse(raw.tag_name.strip_prefix('v').unwrap_or(&raw.tag_name))
+        else {
+            continue;
+        };
+        if !version.pre.is_empty() {
+            continue;
+        }
+        stable.push((version, raw));
+    }
+    stable.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut deduped: Vec<(Version, GithubRelease)> = Vec::with_capacity(stable.len());
+    for (version, raw) in stable {
+        if deduped.last().is_some_and(|(prev, _)| prev == &version) {
+            continue;
+        }
+        deduped.push((version, raw));
+    }
+    let mut iter = deduped.into_iter();
+    let Some((latest_version, latest_raw)) = iter.next() else {
+        return Ok(None);
+    };
+    let Some(mut release) = parse_release_item(latest_raw, latest_version.clone())? else {
+        return Ok(None);
+    };
+    if latest_version > installed {
+        let mut total_bytes = release.notes.len();
+        for (version, raw) in iter {
+            if version <= installed || release.changelog.len() >= MAX_CHANGELOG_RELEASES {
+                break;
+            }
+            let remaining = MAX_TOTAL_NOTES_BYTES.saturating_sub(total_bytes);
+            if remaining == 0 {
+                break;
+            }
+            let limit = MAX_NOTES_BYTES.min(remaining);
+            let notes = release_notes_limited(
+                raw.body.as_deref().unwrap_or_default(),
+                &raw.tag_name,
+                limit,
+            );
+            total_bytes += notes.len();
+            release.changelog.push(ReleaseNotesEntry {
+                version: version.to_string(),
+                notes,
+            });
+        }
+    }
+    Ok(Some(release))
+}
+
+fn parse_release_item(raw: GithubRelease, version: Version) -> Result<Option<Release>> {
     let mut assets = raw
         .assets
         .into_iter()
@@ -81,9 +161,15 @@ pub fn parse_release(bytes: &[u8]) -> Result<Option<Release>> {
         .and_then(|digest| digest.strip_prefix("sha256:"))
         .context("GitHub did not provide the update SHA-256 hash")?;
     validate_digest(digest)?;
+    let notes = release_notes(raw.body.as_deref().unwrap_or_default(), &raw.tag_name);
+    let version_text = version.to_string();
     Ok(Some(Release {
-        notes: release_notes(raw.body.as_deref().unwrap_or_default(), &raw.tag_name),
-        version: version.to_string(),
+        changelog: vec![ReleaseNotesEntry {
+            version: version_text.clone(),
+            notes: notes.clone(),
+        }],
+        notes,
+        version: version_text,
         asset_id: asset.id,
         size: asset.size,
         sha256: digest.to_ascii_lowercase(),
@@ -93,6 +179,10 @@ pub fn parse_release(bytes: &[u8]) -> Result<Option<Release>> {
 /// Display the headings, bullets and inline styles used in our GitHub release notes
 /// as local text. Nothing in the release body is opened or fetched.
 fn release_notes(body: &str, tag: &str) -> String {
+    release_notes_limited(body, tag, MAX_NOTES_BYTES)
+}
+
+fn release_notes_limited(body: &str, tag: &str, max_bytes: usize) -> String {
     let title = format!("True Proxy {}", tag.strip_prefix('v').unwrap_or(tag));
     let mut notes = String::new();
     let mut paragraph_break = false;
@@ -129,9 +219,14 @@ fn release_notes(body: &str, tag: &str) -> String {
                 notes.push_str(part);
             }
         }
-        if notes.len() > MAX_NOTES_BYTES {
-            notes.truncate(notes.floor_char_boundary(MAX_NOTES_BYTES - '…'.len_utf8()));
-            notes.push('…');
+        if notes.len() > max_bytes {
+            let ellipsis = '…'.len_utf8();
+            if max_bytes >= ellipsis {
+                notes.truncate(notes.floor_char_boundary(max_bytes - ellipsis));
+                notes.push('…');
+            } else {
+                notes.truncate(notes.floor_char_boundary(max_bytes));
+            }
             notes.shrink_to_fit();
             break;
         }
@@ -226,6 +321,32 @@ pub fn latest() -> Result<Option<Release>> {
 }
 #[cfg(not(windows))]
 pub fn latest() -> Result<Option<Release>> {
+    anyhow::bail!("Update checks are currently available only on Windows")
+}
+
+#[cfg(windows)]
+pub fn latest_since(installed: &str) -> Result<Option<Release>> {
+    let mut bytes = Vec::new();
+    let status = crate::platform::windows::http::get(
+        RELEASES_API,
+        false,
+        MAX_RELEASES_RESPONSE as u64,
+        |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    if status == 404 {
+        return Ok(None);
+    }
+    ensure!(
+        status == 200,
+        "GitHub returned HTTP {status}. Check again later."
+    );
+    parse_releases(&bytes, installed)
+}
+#[cfg(not(windows))]
+pub fn latest_since(_installed: &str) -> Result<Option<Release>> {
     anyhow::bail!("Update checks are currently available only on Windows")
 }
 
@@ -458,6 +579,78 @@ mod tests {
         let notes = release_notes(&"界".repeat(MAX_NOTES_BYTES), "v1.0.0");
         assert!(notes.len() <= MAX_NOTES_BYTES);
         assert!(notes.ends_with("界…"));
+    }
+
+    #[test]
+    fn release_list_collects_all_missed_stable_changelogs_newest_first() {
+        let item = |tag: &str, body: Option<&str>, id: u64, draft: bool, prerelease: bool| {
+            serde_json::json!({
+                "tag_name": tag,
+                "body": body,
+                "draft": draft,
+                "prerelease": prerelease,
+                "assets": [{
+                    "id": id,
+                    "name": "TrueProxy.exe",
+                    "state": "uploaded",
+                    "size": 12_000_000,
+                    "digest": format!("sha256:{}", "ab".repeat(32)),
+                }]
+            })
+        };
+        let payload = serde_json::json!([
+            item("v0.12.18-rc.1", Some("- RC change"), 180, false, true),
+            item(
+                "v0.12.17",
+                Some("True Proxy 0.12.17\n\n- Added Happ links."),
+                170,
+                false,
+                false
+            ),
+            item("v0.12.16", None, 160, false, false),
+            item("v0.12.15", Some("- Gzip subscriptions."), 150, false, false),
+            item("v0.12.14", Some("- Draft ignored."), 141, true, false),
+            item("v0.12.14", Some("- Installed release."), 140, false, false),
+            item("v0.12.13", Some("- Older release."), 130, false, false),
+        ]);
+        let selected = parse_releases(&serde_json::to_vec(&payload).unwrap(), "0.12.14")
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.version, "0.12.17");
+        assert_eq!(selected.asset_id, 170);
+        assert_eq!(selected.notes, "• Added Happ links.");
+        assert_eq!(
+            selected.changelog,
+            vec![
+                ReleaseNotesEntry {
+                    version: "0.12.17".into(),
+                    notes: "• Added Happ links.".into(),
+                },
+                ReleaseNotesEntry {
+                    version: "0.12.16".into(),
+                    notes: String::new(),
+                },
+                ReleaseNotesEntry {
+                    version: "0.12.15".into(),
+                    notes: "• Gzip subscriptions.".into(),
+                },
+            ]
+        );
+
+        let up_to_date = parse_releases(&serde_json::to_vec(&payload).unwrap(), "0.12.17")
+            .unwrap()
+            .unwrap();
+        assert_eq!(up_to_date.changelog.len(), 1);
+        assert_eq!(up_to_date.changelog[0].version, "0.12.17");
+
+        // Never fall back to an older release if the newest stable release lacks a verified EXE.
+        let mut missing_exe = payload.clone();
+        missing_exe[1]["assets"] = serde_json::json!([]);
+        assert!(
+            parse_releases(&serde_json::to_vec(&missing_exe).unwrap(), "0.12.14")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
