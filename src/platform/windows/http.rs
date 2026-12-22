@@ -3,10 +3,22 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::c_void,
-    ptr,
+    fmt, ptr,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Networking::WinHttp::*;
+
+/// Returned when a subscription server reports `x-hwid-not-supported: true`.
+#[derive(Debug)]
+pub struct HwidRequired;
+
+impl fmt::Display for HwidRequired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("This subscription requires a device identity (HWID).")
+    }
+}
+
+impl std::error::Error for HwidRequired {}
 
 struct Handle(*mut c_void);
 impl Drop for Handle {
@@ -206,14 +218,13 @@ fn request(
         })?;
         success(unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) })?;
         if github.is_none() {
+            if response_flag(request.0, "x-hwid-not-supported")? {
+                return Err(HwidRequired.into());
+            }
             ensure!(
                 !response_flag(request.0, "x-hwid-max-devices-reached")?
                     && !response_flag(request.0, "x-hwid-limit")?,
                 "The subscription device limit has been reached. Remove an unused device in your provider account and retry."
-            );
-            ensure!(
-                !response_flag(request.0, "x-hwid-not-supported")?,
-                "This subscription requires a device identity (HWID). Import its original ShadowNet HTTPS link."
             );
         }
         let mut status = 0u32;

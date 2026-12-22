@@ -523,7 +523,7 @@ component XrayProfiles inherits VerticalLayout {
                 clicked => { XrayModule.import-profile(XrayModule.profile-input); }
             }
         }
-        if XrayModule.profile-input.starts-with("https://"): XrayNote { text: "ShadowNet subscriptions use a saved device identity for this PC."; }
+        if XrayModule.profile-input.starts-with("https://") || XrayModule.profile-input.starts-with("happ://") || XrayModule.profile-input.starts-with("v2raytun://"): XrayNote { text: "Subscriptions requiring HWID use a saved device identity for this PC."; }
         if XrayModule.hpwnr-required: InlineNotice { message: "This encrypted link requires hpwnr. Install the module and continue importing?"; }
         if XrayModule.hpwnr-required: HorizontalLayout { spacing: 8px; alignment: start;
             ActionButton { label: "Install and Import"; icon: "download"; primary: true; enabled: !XrayModule.busy; clicked => { XrayModule.confirm-hpwnr(); } }

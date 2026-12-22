@@ -60,6 +60,8 @@ struct Subscription {
     protected_url: String,
     #[serde(default)]
     active_profile_removed: bool,
+    #[serde(default)]
+    use_hwid: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -228,7 +230,7 @@ impl Settings {
                 self.subscriptions.len() < MAX_PROFILES,
                 "Too many subscriptions"
             );
-            let nodes = fetch_subscription(&url, root)?;
+            let (nodes, use_hwid) = fetch_subscription(&url, root, false)?;
             ensure!(!nodes.is_empty(), "The subscription contains no profiles");
             let id = new_id();
             let protected_url = crate::platform::windows::protect_secret(url.as_str())?;
@@ -237,6 +239,7 @@ impl Settings {
                 id,
                 protected_url,
                 active_profile_removed: false,
+                use_hwid,
             });
             Ok(domains)
         } else {
@@ -266,9 +269,15 @@ impl Settings {
             .iter()
             .find(|source| source.id == id)
             .context("Subscription not found")?;
+        let prefer_hwid = subscription.use_hwid;
         let url = crate::platform::unprotect(&subscription.protected_url)
             .context("Could not open the subscription URL")?;
-        let nodes = fetch_subscription(&https_url(&url)?, root)?;
+        let (nodes, used_hwid) = fetch_subscription(&https_url(&url)?, root, prefer_hwid)?;
+        if used_hwid
+            && let Some(source) = self.subscriptions.iter_mut().find(|source| source.id == id)
+        {
+            source.use_hwid = true;
+        }
         self.merge_nodes(nodes, Some(id))
     }
 
@@ -659,37 +668,59 @@ fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn fetch_subscription(url: &Url, root: Option<&Path>) -> Result<Vec<Node>> {
-    fetch_subscription_using(url, root, assets::get_subscription_with_hwid)
+fn fetch_subscription(
+    url: &Url,
+    root: Option<&Path>,
+    prefer_hwid: bool,
+) -> Result<(Vec<Node>, bool)> {
+    fetch_subscription_using(url, root, prefer_hwid, assets::get_subscription_with_hwid)
+}
+
+fn has_hwid_placeholder(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| {
+        let name = node.name.to_lowercase();
+        name.contains("устройство не определено")
+            || name.contains("проверьте hwid")
+            || name.contains("device not detected")
+            || name.contains("check hwid")
+    })
 }
 
 fn fetch_subscription_using(
     url: &Url,
     root: Option<&Path>,
-    fetch: impl FnOnce(&str, Option<&str>) -> Result<Vec<u8>>,
-) -> Result<Vec<Node>> {
-    let hwid = if super::shadownet::matches(url) {
-        Some(super::shadownet::device_id(root.context(
-            "ShadowNet import requires the local module directory",
-        )?)?)
-    } else {
-        None
+    prefer_hwid: bool,
+    mut fetch: impl FnMut(&str, Option<&str>) -> Result<assets::SubscriptionFetch>,
+) -> Result<(Vec<Node>, bool)> {
+    let load_hwid = || -> Result<String> {
+        super::shadownet::device_id(root.context(
+            "This subscription requires a device identity (HWID) stored in the local module directory",
+        )?)
     };
-    let bytes = fetch(url.as_str(), hwid.as_deref())?;
-    let nodes = parse_subscription(&bytes)?;
-    if hwid.is_some() {
-        ensure!(
-            !nodes.iter().any(|node| {
-                let name = node.name.to_lowercase();
-                name.contains("устройство не определено")
-                    || name.contains("проверьте hwid")
-                    || name.contains("device not detected")
-                    || name.contains("check hwid")
-            }),
-            "ShadowNet did not accept this device. Check the device list and available device slots in your provider account."
-        );
+    if !prefer_hwid {
+        match fetch(url.as_str(), None)? {
+            assets::SubscriptionFetch::Body(bytes) => {
+                let nodes = parse_subscription(&bytes)?;
+                if !has_hwid_placeholder(&nodes) {
+                    return Ok((nodes, false));
+                }
+            }
+            assets::SubscriptionFetch::HwidRequired => {}
+        }
     }
-    Ok(nodes)
+    let hwid = load_hwid()?;
+    let bytes = match fetch(url.as_str(), Some(&hwid))? {
+        assets::SubscriptionFetch::Body(bytes) => bytes,
+        assets::SubscriptionFetch::HwidRequired => {
+            anyhow::bail!("The subscription provider did not accept this device identity (HWID).");
+        }
+    };
+    let nodes = parse_subscription(&bytes)?;
+    ensure!(
+        !has_hwid_placeholder(&nodes),
+        "The subscription provider did not accept this device. Check the device list and available device slots in your provider account."
+    );
+    Ok((nodes, true))
 }
 
 fn link_scheme(input: &str) -> &str {
@@ -1044,7 +1075,11 @@ mod tests {
             gzip(NODE.as_bytes()),
             gzip(base64.as_bytes()),
         ] {
-            let nodes = fetch_subscription_using(&url, None, |_, _| Ok(body)).unwrap();
+            let (nodes, used_hwid) = fetch_subscription_using(&url, None, false, |_, _| {
+                Ok(assets::SubscriptionFetch::Body(body.clone()))
+            })
+            .unwrap();
+            assert!(!used_hwid);
             assert_eq!(nodes.len(), 1);
             assert_eq!(nodes[0].host, "vpn.example.test");
         }
@@ -1096,37 +1131,88 @@ mod tests {
     }
 
     #[test]
-    fn shadownet_downloads_reuse_one_saved_identity_and_other_sources_do_not_send_it() {
+    fn hwid_is_negotiated_for_any_provider_and_reused_while_plain_sources_never_send_it() {
         let root = std::env::temp_dir().join(format!("true-proxy-subscription-{}", new_id()));
-        let url = https_url("https://sub.shadow-net.site/example").unwrap();
-        let mut saved = String::new();
-        for _ in 0..2 {
-            let nodes = fetch_subscription_using(&url, Some(&root), |source, hwid| {
+        let url = https_url("https://sub.any-provider.example/token").unwrap();
+
+        // Plain subscription: single request without HWID; device identity file is never created.
+        let mut calls = 0;
+        let (nodes, used_hwid) =
+            fetch_subscription_using(&url, Some(&root), false, |source, hwid| {
+                calls += 1;
                 assert_eq!(source, url.as_str());
-                let hwid = hwid.expect("ShadowNet requires HWID");
-                if saved.is_empty() {
-                    saved = hwid.to_owned();
-                } else {
-                    assert_eq!(hwid, saved);
-                }
-                Ok(NODE.as_bytes().to_vec())
+                assert!(hwid.is_none());
+                Ok(assets::SubscriptionFetch::Body(NODE.as_bytes().to_vec()))
             })
             .unwrap();
-            assert_eq!(nodes.len(), 1);
-        }
+        assert_eq!((calls, nodes.len(), used_hwid), (1, 1, false));
+        assert!(!root.join("subscription-device.dpapi").exists());
+
+        // Provider returning HwidRequired: automatically retries once with a saved stable HWID.
+        let mut saved = String::new();
+        let mut attempts = 0;
+        let (nodes, used_hwid) = fetch_subscription_using(&url, Some(&root), false, |_, hwid| {
+            attempts += 1;
+            match hwid {
+                None => Ok(assets::SubscriptionFetch::HwidRequired),
+                Some(id) => {
+                    saved = id.to_owned();
+                    Ok(assets::SubscriptionFetch::Body(NODE.as_bytes().to_vec()))
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!((attempts, nodes.len(), used_hwid), (2, 1, true));
+        assert_eq!(saved.len(), 64);
+
+        // Subsequent refresh with prefer_hwid sends the same HWID on the first request.
+        let mut refresh_calls = 0;
+        let (nodes, used_hwid) = fetch_subscription_using(&url, Some(&root), true, |_, hwid| {
+            refresh_calls += 1;
+            assert_eq!(hwid, Some(saved.as_str()));
+            Ok(assets::SubscriptionFetch::Body(NODE.as_bytes().to_vec()))
+        })
+        .unwrap();
+        assert_eq!((refresh_calls, nodes.len(), used_hwid), (1, 1, true));
+
+        // Provider returning a HWID placeholder node without HWID triggers one retry with HWID.
         let placeholder = NODE.replace("#Demo", "#Check%20HWID");
-        let error = fetch_subscription_using(&url, Some(&root), |_, _| {
-            Ok(placeholder.as_bytes().to_vec())
+        let mut placeholder_calls = 0;
+        let (nodes, used_hwid) = fetch_subscription_using(&url, Some(&root), false, |_, hwid| {
+            placeholder_calls += 1;
+            if hwid.is_none() {
+                Ok(assets::SubscriptionFetch::Body(
+                    placeholder.as_bytes().to_vec(),
+                ))
+            } else {
+                assert_eq!(hwid, Some(saved.as_str()));
+                Ok(assets::SubscriptionFetch::Body(NODE.as_bytes().to_vec()))
+            }
+        })
+        .unwrap();
+        assert_eq!((placeholder_calls, nodes.len(), used_hwid), (2, 1, true));
+
+        // If the server still rejects the device with HWID, fail cleanly without looping.
+        let error = fetch_subscription_using(&url, Some(&root), true, |_, _| {
+            Ok(assets::SubscriptionFetch::Body(
+                placeholder.as_bytes().to_vec(),
+            ))
         })
         .err()
         .unwrap();
         assert!(error.to_string().contains("did not accept this device"));
-        let other = https_url("https://example.test/list").unwrap();
-        fetch_subscription_using(&other, None, |_, hwid| {
-            assert!(hwid.is_none());
-            Ok(NODE.as_bytes().to_vec())
+
+        let error = fetch_subscription_using(&url, Some(&root), false, |_, _| {
+            Ok(assets::SubscriptionFetch::HwidRequired)
         })
+        .err()
         .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("did not accept this device identity")
+        );
+
         fs::remove_file(root.join("subscription-device.dpapi")).unwrap();
         fs::remove_dir(root).unwrap();
     }
@@ -1229,6 +1315,7 @@ mod tests {
             id: id.to_owned(),
             protected_url: String::new(),
             active_profile_removed: false,
+            use_hwid: false,
         });
     }
 
@@ -1546,6 +1633,7 @@ mod tests {
                 id: id.clone(),
                 protected_url: String::new(),
                 active_profile_removed: false,
+                use_hwid: false,
             });
         }
         let nodes = [

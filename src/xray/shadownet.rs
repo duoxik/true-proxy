@@ -1,4 +1,5 @@
-//! ShadowNet subscription device identity. No hardware identifiers are collected.
+//! Persistent random device identity (HWID) for device-bound subscriptions.
+//! No hardware identifiers are collected; the random ID is protected with DPAPI.
 
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -6,12 +7,6 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::Path,
 };
-use url::Url;
-
-pub(super) fn matches(url: &Url) -> bool {
-    url.host_str()
-        .is_some_and(|host| host == "shadow-net.site" || host.ends_with(".shadow-net.site"))
-}
 
 pub(super) fn device_id(root: &Path) -> Result<String> {
     let path = root.join("subscription-device.dpapi");
@@ -96,18 +91,5 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "damaged");
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
-    }
-
-    #[test]
-    fn only_the_exact_provider_domain_and_its_subdomains_match() {
-        assert!(matches(
-            &Url::parse("https://sub.shadow-net.site/example").unwrap()
-        ));
-        assert!(!matches(
-            &Url::parse("https://shadow-net.site.evil.test/example").unwrap()
-        ));
-        assert!(!matches(
-            &Url::parse("https://notshadow-net.site/example").unwrap()
-        ));
     }
 }

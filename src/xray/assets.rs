@@ -502,11 +502,24 @@ pub fn prune_geo(root: &Path, in_use: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-pub fn get_subscription(url: &str) -> Result<Vec<u8>> {
-    get_subscription_with_hwid(url, None)
+pub(super) enum SubscriptionFetch {
+    Body(Vec<u8>),
+    HwidRequired,
 }
 
-pub(super) fn get_subscription_with_hwid(url: &str, hwid: Option<&str>) -> Result<Vec<u8>> {
+pub fn get_subscription(url: &str) -> Result<Vec<u8>> {
+    match get_subscription_with_hwid(url, None)? {
+        SubscriptionFetch::Body(data) => Ok(data),
+        SubscriptionFetch::HwidRequired => {
+            anyhow::bail!("This subscription requires a device identity (HWID).")
+        }
+    }
+}
+
+pub(super) fn get_subscription_with_hwid(
+    url: &str,
+    hwid: Option<&str>,
+) -> Result<SubscriptionFetch> {
     const MAX_SUBSCRIPTION: u64 = 1024 * 1024;
     let mut data = Vec::new();
     let receive = |chunk: &[u8]| {
@@ -514,7 +527,7 @@ pub(super) fn get_subscription_with_hwid(url: &str, hwid: Option<&str>) -> Resul
         Ok(())
     };
     #[cfg(windows)]
-    let status = if let Some(hwid) = hwid {
+    let response = if let Some(hwid) = hwid {
         crate::platform::windows::http::get_https_with_headers(
             url,
             &[
@@ -524,18 +537,30 @@ pub(super) fn get_subscription_with_hwid(url: &str, hwid: Option<&str>) -> Resul
             ],
             MAX_SUBSCRIPTION,
             receive,
-        )?
+        )
     } else {
-        get(url, None, MAX_SUBSCRIPTION, receive)?
+        get(url, None, MAX_SUBSCRIPTION, receive)
     };
     #[cfg(not(windows))]
-    let status = {
+    let response = {
         let _ = hwid;
-        get(url, None, MAX_SUBSCRIPTION, receive)?
+        get(url, None, MAX_SUBSCRIPTION, receive)
+    };
+    let status = match response {
+        Ok(status) => status,
+        #[cfg(windows)]
+        Err(error)
+            if error
+                .downcast_ref::<crate::platform::windows::http::HwidRequired>()
+                .is_some() =>
+        {
+            return Ok(SubscriptionFetch::HwidRequired);
+        }
+        Err(error) => return Err(error),
     };
     ensure!(status == 200, "Subscription returned HTTP {status}");
     ensure!(!data.is_empty(), "The subscription is empty");
-    Ok(data)
+    Ok(SubscriptionFetch::Body(data))
 }
 
 fn stable_version(version: &str) -> Result<Version> {
