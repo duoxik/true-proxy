@@ -109,6 +109,8 @@ export global XrayModule {
     callback confirm-hpwnr;
     callback cancel-hpwnr;
     callback refresh-subscription(string);
+    callback remove-subscription(string);
+    callback clear-manual-profiles;
     callback activate-profile(string);
     callback remove-profile(string);
     pure callback port-draft(string, bool, int) -> XrayPortDraft;
@@ -379,6 +381,7 @@ component XrayProfileItem inherits SurfaceCard {
             icon: "trash"; icon-only: true; quiet: true; icon-ink: Theme.muted;
             enabled: !XrayModule.busy;
             clicked => { XrayModule.remove-profile(root.profile.id); }
+            Tooltip { text: @markdown("Delete profile"); }
         }
         profile-switch := RuleSwitch {
             label: "Activate " + root.profile.name;
@@ -441,6 +444,8 @@ component ProfileContainer inherits FormCard {
     callback reveal-position(length);
     in property <bool> active-removed;
     in property <[XrayProfileRow]> rows;
+    private property <bool> confirming-remove;
+    changed owner => { root.confirming-remove = false; }
     HorizontalLayout {
         height: 36px; spacing: 8px; cross-axis-alignment: center;
         Text { text: root.group-name; font-size: 16px; font-weight: 600; color: Theme.text; min-width: 0px; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
@@ -450,7 +455,44 @@ component ProfileContainer inherits FormCard {
             trailing-icon: false;
             accessible-label: "Refresh " + root.group-name;
             enabled: !XrayModule.busy;
-            clicked => { XrayModule.refresh-subscription(root.owner); }
+            clicked => { root.confirming-remove = false; XrayModule.refresh-subscription(root.owner); }
+        }
+        if root.owner != "" || root.rows.length > 0: ActionButton {
+            label: root.owner != "" ? ("Remove " + root.group-name) : "Remove all manual profiles";
+            icon: "trash"; icon-only: true; quiet: true;
+            icon-ink: root.confirming-remove ? Theme.danger : Theme.muted;
+            height: 36px;
+            enabled: !XrayModule.busy;
+            clicked => { root.confirming-remove = !root.confirming-remove; }
+            Tooltip { text: @markdown("\{root.owner != "" ? "Delete subscription" : "Delete all manual profiles"}"); }
+        }
+    }
+    if root.confirming-remove && (root.owner != "" || root.rows.length > 0): InlineNotice {
+        message: root.owner != ""
+            ? ("Remove " + root.group-name + " and all its profiles?")
+            : "Remove all manually imported profiles?";
+    }
+    if root.confirming-remove && (root.owner != "" || root.rows.length > 0): HorizontalLayout {
+        spacing: 8px; alignment: start;
+        ActionButton {
+            label: root.owner != "" ? "Remove subscription" : "Remove all";
+            accessible-label: root.owner != "" ? ("Confirm remove " + root.group-name) : "Confirm remove all manual profiles";
+            icon: "trash";
+            fill: Theme.danger-soft; outline: Theme.danger; ink: Theme.danger;
+            height: 34px;
+            enabled: !XrayModule.busy;
+            clicked => {
+                root.confirming-remove = false;
+                if root.owner != "" { XrayModule.remove-subscription(root.owner); }
+                else { XrayModule.clear-manual-profiles(); }
+            }
+        }
+        ActionButton {
+            label: "Cancel";
+            accessible-label: root.owner != "" ? ("Cancel remove " + root.group-name) : "Cancel remove manual profiles";
+            height: 34px;
+            enabled: !XrayModule.busy;
+            clicked => { root.confirming-remove = false; }
         }
     }
     if root.active-removed: InlineNotice { message: "Active profile removed"; error: true; }

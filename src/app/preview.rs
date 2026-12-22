@@ -201,11 +201,31 @@ pub(crate) fn populate_xray_fixture(ui: &crate::MainWindow, restart_fixture: Opt
             refresh_port(&ui, &settings);
         }
     });
+    let model = settings.clone();
     let weak = ui.as_weak();
+    let refresh_profile = refresh.clone();
     xray.on_remove_profile(move |id| {
         if let Some(ui) = weak.upgrade() {
-            let mut settings = settings.borrow_mut();
+            let mut settings = model.borrow_mut();
             settings.remove_profile(&id);
+            refresh_profile(&ui, &settings);
+        }
+    });
+    let model = settings.clone();
+    let weak = ui.as_weak();
+    let refresh_sub = refresh.clone();
+    xray.on_remove_subscription(move |id| {
+        if let Some(ui) = weak.upgrade() {
+            let mut settings = model.borrow_mut();
+            settings.remove_subscription(&id);
+            refresh_sub(&ui, &settings);
+        }
+    });
+    let weak = ui.as_weak();
+    xray.on_clear_manual_profiles(move || {
+        if let Some(ui) = weak.upgrade() {
+            let mut settings = settings.borrow_mut();
+            settings.clear_manual_profiles();
             refresh(&ui, &settings);
         }
     });

@@ -445,6 +445,19 @@ impl Settings {
         self.prune_hosts();
     }
 
+    pub fn remove_subscription(&mut self, id: &str) {
+        self.profiles
+            .retain(|profile| profile.subscription.as_deref() != Some(id));
+        self.subscriptions.retain(|source| source.id != id);
+        self.prune_hosts();
+    }
+
+    pub fn clear_manual_profiles(&mut self) {
+        self.profiles
+            .retain(|profile| profile.subscription.is_some());
+        self.prune_hosts();
+    }
+
     pub fn host_domains(&self) -> BTreeSet<&str> {
         self.profiles
             .iter()
@@ -1516,6 +1529,66 @@ mod tests {
         let last = settings.profiles[0].id.clone();
         settings.remove_profile(&last);
         assert!(settings.hosts.is_empty());
+    }
+
+    #[test]
+    fn removing_subscription_or_manual_profiles_prunes_unused_hosts_only() {
+        let mut settings = Settings::default();
+        let shared = "192.0.2.10".parse().unwrap();
+        let sub_only = "192.0.2.20".parse().unwrap();
+        let manual_only = "192.0.2.30".parse().unwrap();
+
+        let sub_a = "sub-a".to_owned();
+        let sub_b = "sub-b".to_owned();
+        let sub_empty = "sub-empty".to_owned();
+        for id in [&sub_a, &sub_b, &sub_empty] {
+            settings.subscriptions.push(Subscription {
+                id: id.clone(),
+                protected_url: String::new(),
+                active_profile_removed: false,
+            });
+        }
+        let nodes = [
+            (NODE, Some(sub_a.as_str())),
+            (
+                &NODE.replace("vpn.example.test", "sub-a.example.test"),
+                Some(sub_a.as_str()),
+            ),
+            (NODE, Some(sub_b.as_str())),
+            (
+                &NODE.replace("vpn.example.test", "manual.example.test"),
+                None,
+            ),
+        ];
+        for (link, source) in nodes {
+            settings
+                .merge_nodes(parse_nodes(link.as_bytes()).unwrap(), source)
+                .unwrap();
+        }
+        settings.hosts.insert("vpn.example.test".into(), shared);
+        settings.hosts.insert("sub-a.example.test".into(), sub_only);
+        settings
+            .hosts
+            .insert("manual.example.test".into(), manual_only);
+
+        settings.remove_subscription(&sub_empty);
+        assert_eq!(
+            settings.subscription_ids().collect::<Vec<_>>(),
+            ["sub-a", "sub-b"]
+        );
+
+        settings.remove_subscription(&sub_a);
+        assert_eq!(settings.subscription_ids().collect::<Vec<_>>(), ["sub-b"]);
+        assert_eq!(settings.profiles.len(), 2);
+        assert!(settings.hosts.contains_key("vpn.example.test"));
+        assert!(!settings.hosts.contains_key("sub-a.example.test"));
+        assert!(settings.hosts.contains_key("manual.example.test"));
+
+        settings.clear_manual_profiles();
+        assert_eq!(settings.profiles.len(), 1);
+        assert_eq!(settings.profiles[0].subscription.as_deref(), Some("sub-b"));
+        assert!(settings.hosts.contains_key("vpn.example.test"));
+        assert!(!settings.hosts.contains_key("manual.example.test"));
     }
 
     #[test]

@@ -1,8 +1,8 @@
-True Proxy 0.12.17
+True Proxy 0.12.18
 
-- X-Ray now supports encrypted Happ links (`happ://crypt/` through `happ://crypt5/`) through the optional local `hpwnr` module, as well as `happ://add/` wrapper links for HTTPS subscriptions and VLESS profiles.
-- **What's new** now lists release notes for every missed stable version between your installed version and the offered update in a single scrollable dialog.
+- In **X-RAY → Profiles**, subscriptions can now be removed as a whole (including empty subscriptions) from the subscription card header with inline confirmation, instead of deleting profiles one by one.
+- **Manual Profiles** now also includes a confirmed **Remove all** action, and individual profile delete buttons show a `Delete profile` tooltip.
 
 Windows x64. WinDivert is bundled in the executable. The interception backend is experimental.
 
-[![Made with Slint](https://raw.githubusercontent.com/duoxik/true-proxy/v0.12.17/docs/branding/slint-badge.png)](https://slint.dev)
+[![Made with Slint](https://raw.githubusercontent.com/duoxik/true-proxy/v0.12.18/docs/branding/slint-badge.png)](https://slint.dev)

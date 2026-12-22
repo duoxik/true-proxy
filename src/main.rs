@@ -1657,4 +1657,75 @@ mod ui_tests {
             }
         }
     }
+
+    #[test]
+    fn xray_profiles_confirm_removing_subscription_and_manual_profiles() {
+        use slint::{ModelRc, VecModel};
+        i_slint_backend_testing::init_no_event_loop();
+        for dark in [true, false] {
+            for (width, height) in [(1240., 780.), (960., 640.)] {
+                let ui = MainWindow::new().unwrap();
+                ui.window().set_size(slint::LogicalSize::new(width, height));
+                ui.set_dark_theme(dark);
+                let xray = ui.global::<XrayModule>();
+                xray.set_installed(true);
+                let profile = |id: &str, name: &str| XrayProfileRow {
+                    id: id.into(),
+                    name: name.into(),
+                    ..Default::default()
+                };
+                xray.set_profiles(ModelRc::new(VecModel::from(vec![profile(
+                    "manual-1",
+                    "Manual node",
+                )])));
+                xray.set_subscriptions(ModelRc::new(VecModel::from(vec![
+                    XraySubscriptionGroup {
+                        id: "sub-a".into(),
+                        name: "Subscription 1".into(),
+                        profiles: ModelRc::new(VecModel::from(vec![profile("a-1", "Node A1")])),
+                        ..Default::default()
+                    },
+                    XraySubscriptionGroup {
+                        id: "sub-b".into(),
+                        name: "Subscription 2".into(),
+                        profiles: ModelRc::default(),
+                        ..Default::default()
+                    },
+                ])));
+                let removed_sub = Rc::new(Cell::new(slint::SharedString::default()));
+                let cleared_manual = Rc::new(Cell::new(0usize));
+                xray.on_remove_subscription({
+                    let removed_sub = removed_sub.clone();
+                    move |id| removed_sub.set(id)
+                });
+                xray.on_clear_manual_profiles({
+                    let cleared_manual = cleared_manual.clone();
+                    move || cleared_manual.set(cleared_manual.get() + 1)
+                });
+                ui.show().unwrap();
+                click(&ui, "Xray Profiles");
+
+                // Cancel keeps subscription untouched.
+                click(&ui, "Remove Subscription 1");
+                click(&ui, "Cancel remove Subscription 1");
+                assert_eq!(removed_sub.take().as_str(), "");
+
+                // Confirm removes the exact clicked subscription (including an empty one).
+                click(&ui, "Remove Subscription 2");
+                click(&ui, "Confirm remove Subscription 2");
+                assert_eq!(removed_sub.take().as_str(), "sub-b");
+
+                // Confirm clears all manual profiles.
+                let scroll = ElementHandle::find_by_element_id(&ui, "XrayView::settings-scroll")
+                    .next()
+                    .unwrap();
+                scroll.scroll(0., -scroll.size().height);
+                click(&ui, "Remove all manual profiles");
+                scroll.scroll(0., -scroll.size().height);
+                click(&ui, "Confirm remove all manual profiles");
+                assert_eq!(cleared_manual.get(), 1);
+                ui.hide().unwrap();
+            }
+        }
+    }
 }

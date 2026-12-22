@@ -48,6 +48,8 @@ enum Command {
     AddPort,
     RemovePort(String),
     Remove(String),
+    RemoveSubscription(String),
+    ClearManualProfiles,
     RefreshHosts,
     SaveDraft(i32, SettingsDraft),
     SavePort(PortEdit, i32),
@@ -436,6 +438,18 @@ impl Controller {
             Command::Remove(id) => {
                 self.change(false, |settings| {
                     settings.remove_profile(&id);
+                    Ok(())
+                })?;
+            }
+            Command::RemoveSubscription(id) => {
+                self.change(false, |settings| {
+                    settings.remove_subscription(&id);
+                    Ok(())
+                })?;
+            }
+            Command::ClearManualProfiles => {
+                self.change(false, |settings| {
+                    settings.clear_manual_profiles();
                     Ok(())
                 })?;
             }
@@ -1488,6 +1502,8 @@ pub(super) fn wire(
     );
     bind!(on_activate_profile, Command::Activate, string);
     bind!(on_remove_profile, Command::Remove, string);
+    bind!(on_remove_subscription, Command::RemoveSubscription, string);
+    bind!(on_clear_manual_profiles, Command::ClearManualProfiles);
     bind!(on_add_port, Command::AddPort);
     bind!(on_remove_port, Command::RemovePort, string);
     let assign = send.clone();
